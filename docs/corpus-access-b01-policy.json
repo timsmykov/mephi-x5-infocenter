@@ -1,0 +1,57 @@
+{
+  "whole": {
+    "1017": ["returns"],
+    "1018": ["pickup"],
+    "1023": ["shift-lead"],
+    "1129": ["shift-work"],
+    "1145": ["store-maintenance"],
+    "1155": ["order-launch"],
+    "1221": ["floor"],
+    "0248": ["shift-work"],
+    "0544": ["shift-lead"],
+    "0245": ["service-post"],
+    "0680": ["returns"],
+    "0196": ["return-claims"],
+    "0627": ["receiving"],
+    "0384": ["close-period"],
+    "0003": ["floor"],
+    "0204": ["blocked-store"],
+    "0158": ["service-post"],
+    "0870": ["floor"],
+    "0758": ["assortment"],
+    "0227": ["floor"],
+    "0499": ["floor"],
+    "0677": ["repack"],
+    "0324": ["floor","receiving"],
+    "0379": ["service-post","shift-work"],
+    "0836": ["service-post"],
+    "0111": ["floor","receiving"],
+    "0153": ["floor","receiving"]
+  },
+  "split": {
+    "0298": [["store","Работа с клиентом A4 в магазине",["a4-store"],[[1,10],[17,46],[78,99],[103,119]]],["criteria","Критерии присвоения категории A4",["a4-policy"],[[11,16]]],["support","Обработка обращений A4 службой поддержки",["a4-support"],[[47,77]]],["audit","Аудит обслуживания клиентов A4",["service-audit"],[[100,102]]]],
+    "0340": [["store","Участие магазина в сервисной аналитике",["store-analytics"],[[1,41],[74,104],[116,122]]],["report","Сводная сервисная аналитика и отчёт",["service-audit"],[[42,73],[105,115],[123,130]]]],
+    "0610": [["store","Кассовые операции и первичная фиксация по программе лояльности",["loyalty-store"],[[1,53],[64,101]]],["approval","Согласование компенсаций по программе лояльности",["loyalty-approval"],[[54,56]]],["support","Обработка заявок по лояльности в поддержке",["loyalty-support"],[[57,63]]]],
+    "0329": [["store","Осмотр и обслуживание входной группы",["entry-store"],[[1,46],[52,106]]],["close","Порядок закрытия входной группы",["entry-close"],[[47,51]]]]
+  },
+  "public": {
+    "1018": ["Получение заказа — тестовая памятка покупателю",[[46,48],[74,76]],"Чтобы получить заказ самовывозом, проверьте его готовность и подойдите в зону выдачи. Держите под рукой доступное подтверждение заказа. Если вам предлагают замену отсутствующей позиции, уточните дальнейшие действия в канале поддержки."],
+    "0836": ["Обращение по сервисному пакету — тестовая памятка покупателю",[[23,28]],"Чтобы обратиться по сервисному пакету, подготовьте подтверждение пакета или покупки и кратко опишите проблему. Уточните доступный канал обращения и действующие условия обслуживания в магазине или в поддержке."],
+    "0610": ["Проверка начисления и списания бонусов — тестовая памятка покупателю",[[40,43]],"Проверьте начисление или списание бонусов по чеку и в доступном канале программы лояльности. Если баланс отличается от ожидаемого, подготовьте подтверждение покупки и обратитесь в поддержку. Условия начисления, списания и срока действия уточняйте в опубликованных правилах программы."]
+  },
+  "withheld": {
+    "0623": "edition",
+    "0630": "edition",
+    "0719": "outside-mvp",
+    "0664": "outside-mvp",
+    "0164": "archive"
+  },
+  "readers": {
+    "buyer": {"role":"buyer","groups":[]},
+    "cashier": {"role":"staff","groups":["shift-work","returns","pickup","service-post","repack","entry-store","a4-store","loyalty-store"]},
+    "floor": {"role":"staff","groups":["shift-work","floor","pickup","receiving","repack","order-launch","entry-store"]},
+    "shift": {"role":"management","groups":["shift-work","shift-lead","returns","pickup","service-post","floor","receiving","repack","entry-store","entry-close","a4-store","loyalty-store"]},
+    "manager": {"role":"management","groups":["shift-work","returns","return-claims","pickup","service-post","floor","receiving","close-period","blocked-store","store-maintenance","assortment","entry-store","entry-close","store-analytics","a4-store","loyalty-store","loyalty-approval"]},
+    "specialist": {"role":"management","groups":["a4-policy","a4-support","service-audit","loyalty-support"]}
+  }
+}
