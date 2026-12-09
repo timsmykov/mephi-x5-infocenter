@@ -1,13 +1,10 @@
-import json
 import os
 import sys
 import time
 from pathlib import Path
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
-from uuid import uuid4
 
 from interface import Interface
+from telegram_api import ApiError, Telegram
 
 NAME = "Инфоцентр · X5 × МИФИ"
 DESCRIPTION = (
@@ -23,53 +20,9 @@ COMMANDS = [
     {"command": "help", "description": "Как пользоваться ботом"},
     {"command": "examples", "description": "Посмотреть примеры вопросов"},
     {"command": "about", "description": "Узнать о проекте"},
+    {"command": "rich", "description": "Пример форматированного ответа"},
 ]
 HEARTBEAT = Path("/tmp/telegram-poll")
-
-
-class ApiError(Exception):
-    def __init__(self, method, code=None, retry_after=0):
-        self.code = code
-        self.retry_after = retry_after
-        super().__init__(f"{method}: HTTP {code}" if code else f"{method}: ошибка соединения")
-
-
-class Telegram:
-    def __init__(self, token):
-        self.api = f"https://api.telegram.org/bot{token}"
-
-    def call(self, method, fields=None, photo=None, timeout=12):
-        if photo is None:
-            data = json.dumps(fields or {}, ensure_ascii=False).encode()
-            content_type = "application/json"
-        else:
-            boundary = uuid4().hex
-            data = (
-                f'--{boundary}\r\nContent-Disposition: form-data; name="photo"\r\n\r\n'
-                f'{json.dumps({"type": "static", "photo": "attach://avatar"})}\r\n'
-                f'--{boundary}\r\nContent-Disposition: form-data; name="avatar"; filename="avatar.jpg"\r\n'
-                "Content-Type: image/jpeg\r\n\r\n"
-            ).encode() + photo + f"\r\n--{boundary}--\r\n".encode()
-            content_type = f"multipart/form-data; boundary={boundary}"
-
-        request = Request(f"{self.api}/{method}", data=data, headers={"Content-Type": content_type})
-        try:
-            with urlopen(request, timeout=timeout) as response:
-                payload = json.load(response)
-        except HTTPError as error:
-            retry_after = 0
-            if error.code == 429:
-                try:
-                    retry_after = json.load(error).get("parameters", {}).get("retry_after", 0)
-                except (ValueError, OSError):
-                    pass
-            raise ApiError(method, error.code, retry_after) from None
-        except (URLError, OSError, ValueError):
-            raise ApiError(method) from None
-
-        if not payload.get("ok"):
-            raise ApiError(method, payload.get("error_code"))
-        return payload["result"]
 
 
 def identity(api):
@@ -145,7 +98,10 @@ def configure(api, upload_avatar):
         return
 
     previous = api.call("getUserProfilePhotos", {"user_id": info["id"], "limit": 1})
-    api.call("setMyProfilePhoto", photo=Path(__file__).with_name("avatar.jpg").read_bytes())
+    avatar = Path(__file__).with_name("avatar.jpg").read_bytes()
+    api.call("setMyProfilePhoto",
+             {"photo": {"type": "static", "photo": "attach://avatar"}},
+             uploads={"avatar": ("avatar.jpg", "image/jpeg", avatar)})
     current = api.call("getUserProfilePhotos", {"user_id": info["id"], "limit": 1})
     if not current["photos"] or current["photos"] == previous["photos"]:
         raise SystemExit("Telegram не подтвердил новый аватар.")
