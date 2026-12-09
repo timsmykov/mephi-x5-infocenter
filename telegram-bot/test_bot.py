@@ -1,11 +1,13 @@
 import json
 from email import policy
 from email.parser import BytesParser
+from html import unescape
+import re
 import unittest
 from unittest.mock import Mock
 
 from interface import Interface, ROLES
-from rich_message import send_demo
+from rich_message import plain_parts, send_demo
 from telegram_api import ApiError, encode_request
 
 
@@ -34,16 +36,40 @@ class BotTests(unittest.TestCase):
         rich = fields["rich_message"]
         self.assertIn("<table>", rich["html"])
         self.assertIn("<tg-math-block>", rich["html"])
-        self.assertIn('src="tg://photo?id=demo"', rich["html"])
-        self.assertEqual(rich["media"][0]["media"]["media"], "attach://illustration")
+        self.assertIn('src="tg://photo?id=page1"', rich["html"])
+        self.assertIn('src="tg://photo?id=page2"', rich["html"])
+        self.assertEqual(len(rich["media"]), 2)
+        self.assertEqual(rich["media"][0]["media"]["media"], "attach://document_page_1")
         data, content_type = encode_request(fields, api.call.call_args.kwargs["uploads"])
         message = BytesParser(policy=policy.default).parsebytes(
             f"Content-Type: {content_type}\r\n\r\n".encode() + data
         )
         parts = {p.get_param("name", header="content-disposition"): p for p in message.iter_parts()}
         self.assertEqual(json.loads(parts["rich_message"].get_payload(decode=True)), rich)
-        self.assertEqual(parts["illustration"].get_content_type(), "image/jpeg")
-        self.assertTrue(parts["illustration"].get_payload(decode=True).startswith(b"\xff\xd8"))
+        for number in (1, 2):
+            part = parts[f"document_page_{number}"]
+            self.assertEqual(part.get_content_type(), "image/png")
+            self.assertTrue(part.get_payload(decode=True).startswith(b"\x89PNG"))
+
+    def test_long_command_is_one_rich_message_and_fallback_stays_bounded(self):
+        api = Mock()
+        Interface().handle(api, "demo", {"message": {
+            "chat": {"type": "private", "id": 42}, "text": "/rich long",
+        }})
+        api.call.assert_called_once()
+        raw = api.call.call_args.args[1]["rich_message"]["html"]
+        text = unescape(re.sub(r"<[^>]*>", "", raw))
+        self.assertGreater(len(text), 4096)
+        self.assertLessEqual(len(text), 5000)
+        self.assertIn("Конец учебного приложения", text)
+        api = Mock()
+        api.call.side_effect = [ApiError("sendRichMessage", 400), {}, {}]
+        send_demo(api, 42, long=True)
+        fallback = [call.args[1]["text"] for call in api.call.call_args_list[1:]]
+        self.assertEqual(len(fallback), 2)
+        self.assertTrue(all(0 < len(part) <= 4096 for part in fallback))
+        self.assertTrue(fallback[-1].endswith("Конец учебного приложения"))
+        self.assertTrue(all(len(part) <= 4096 for part in plain_parts("я" * 6500)))
 
     def test_confirmed_rejection_sends_plain_text(self):
         for code in (400, 404):

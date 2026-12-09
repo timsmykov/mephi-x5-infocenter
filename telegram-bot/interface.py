@@ -227,11 +227,12 @@ class Interface:
 
         text = message.get("text", "").strip().casefold()
         if text.startswith("/"):
-            text, _, recipient = text.split(maxsplit=1)[0].partition("@")
+            command, *args = text.split(maxsplit=1)
+            text, _, recipient = command.partition("@")
             if recipient and recipient != username:
                 return
             if text == "/rich":
-                send_demo(api, chat_id)
+                send_demo(api, chat_id, long=args == ["long"])
                 return
             if text == "/start":
                 self.roles.pop(chat_id, None)
