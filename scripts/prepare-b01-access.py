@@ -7,6 +7,11 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+GROUPS_BY_MINIMUM_ROLE = {
+    "buyer": ["public", "staff", "management-all"],
+    "staff": ["staff", "management-all"],
+    "management": ["management-all"],
+}
 
 
 def read_csv(path):
@@ -34,7 +39,7 @@ def prepare(corpus, output, runtime):
             raise ValueError(f"{row['id']}: SHA-256 mismatch.")
         lines = raw.decode("utf-8-sig").splitlines()
         title = next(line.lstrip("# ").strip() for line in lines if line.startswith("# "))
-        records.append(write_record(output, row, "whole", title, policy["whole"].get(key, []),
+        records.append(write_record(output, row, "whole", title, policy["whole"].get(key, "management"),
                                     [[1, len(lines)]], raw.decode("utf-8-sig")))
         if key in policy["split"]:
             sections = policy["split"][key]
@@ -42,23 +47,23 @@ def prepare(corpus, output, runtime):
                         for start, end in spans for number in range(start, end + 1)]
             if sorted(coverage) != list(range(1, len(lines) + 1)):
                 raise ValueError(f"{row['id']}: section ranges must cover the original exactly once.")
-            for suffix, section_title, groups, spans in sections:
+            for suffix, section_title, role, spans in sections:
                 text = "\n\n".join("\n".join(lines[start - 1:end]).strip() for start, end in spans)
-                records.append(write_record(output, row, suffix, section_title, groups, spans, text))
+                records.append(write_record(output, row, suffix, section_title, role, spans, text))
         if key in policy["public"]:
             public_title, spans, text = policy["public"][key]
             if any(not 1 <= start <= end <= len(lines) for start, end in spans):
                 raise ValueError(f"{row['id']}: invalid public candidate source ranges.")
-            records.append(write_record(output, row, "public", public_title, ["public"], spans, text))
+            records.append(write_record(output, row, "public", public_title, "buyer", spans, text))
 
-    result = {"source_id": "b01-pilot", "records": records, "readers": policy["readers"]}
+    result = {"source_id": "b01-pilot", "records": records}
     runtime.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
     print(f"{len(b01)} originals verified, {len(records)} pilot entries.")
 
 
-def write_record(output, row, suffix, title, groups, spans, text):
+def write_record(output, row, suffix, title, role, spans, text):
     slug = row["id"].lower() + "-" + suffix
-    groups = [*groups, "management-all"]
+    groups = GROUPS_BY_MINIMUM_ROLE[role]
     frontmatter = {
         "title": title,
         "type": "note",
@@ -72,7 +77,7 @@ def write_record(output, row, suffix, title, groups, spans, text):
     header = "\n".join(f"{key}: {json.dumps(value, ensure_ascii=False)}" for key, value in frontmatter.items())
     marker = "aclb01" + slug.replace("-", "")
     (output / f"{slug}.md").write_text(f"---\n{header}\n---\n# {title}\n\n{marker}\n\n{text.strip()}\n")
-    return {"slug": slug, "id": row["id"], "groups": groups, "marker": marker}
+    return {"slug": slug, "id": row["id"], "minimum_role": role, "marker": marker}
 
 
 if __name__ == "__main__":

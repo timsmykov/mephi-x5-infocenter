@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "telegram-bot"))
-from knowledge_backend import KnowledgeBackend, Reader, ReaderRegistry
+from knowledge_backend import KnowledgeBackend, ReaderRegistry, ROLES
 
 
 def message(sender, chat_id=90000, detail=None):
@@ -41,95 +41,98 @@ def run(endpoint, policy, tokens, keyword_only=False):
     assert len(originals) == 36 and len(records) == 50
     with TemporaryDirectory() as temp:
         path = Path(temp) / "assignments.sqlite3"
-        accounts = []
-        events = {"buyer": message(20000, chat_id=20001)}
-        for sender, (profile, reader) in enumerate(policy["readers"].items(), 20000):
-            if profile != "buyer":
-                events[profile] = message(sender)
-                accounts.append((sender, "store-b01", reader["role"], profile, None, None))
-        accounts += [
-            (21000, "store-other", "management", "manager", None, None),
+        events = {"buyer": message(20000, chat_id=20001), "staff": message(20001), "management": message(20002)}
+        accounts = [
+            (20001, "store-b01", "staff", "cashier", None, None),
+            (20002, "store-b01", "management", "manager", None, None),
+            (21000, "store-other", "management", "shift", None, None),
             (21001, "store-b01", "management", "manager", int(time.time()) - 60, None),
-            (21002, "store-b01", "staff", "manager", None, None),
-            (21003, "store-other", "staff", "cashier", None, None),
+            (21002, "store-b01", "unknown", "manager", None, None),
+            (21003, "store-other", "staff", "floor", None, None),
         ]
         create_registry(path, accounts)
-        registry = ReaderRegistry(path, "store-b01")
-        grants = {name: (reader["role"], tokens[name]) for name, reader in policy["readers"].items()}
-        backend = KnowledgeBackend(registry, endpoint, policy["source_id"], grants)
-        assert registry.resolve(events["buyer"]) == Reader("buyer", "buyer")
+        registry = ReaderRegistry(path)
+        backend = KnowledgeBackend(registry, endpoint, policy["source_id"], tokens)
+        assert registry.resolve(events["buyer"]) == "buyer"
         callback = {"callback_query": {"from": {"id": 20000},
                     "message": {"chat": {"id": 20001, "type": "private"}}, "data": "role:director"}}
-        assert registry.resolve(callback) == Reader("buyer", "buyer")
-        assert registry.resolve(message(21000)) == Reader("management", "manager")
-        assert registry.resolve(message(21003)) == Reader("buyer", "buyer")
-        assert registry.resolve(message(21001)) == Reader("buyer", "buyer")
+        assert registry.resolve(callback) == "buyer"
+        assert registry.resolve(message(21001)) == "buyer"
+        assert registry.resolve(message(21002)) == "buyer"
+        for role, secondary in (("buyer", 21004), ("staff", 21003), ("management", 21000)):
+            assert registry.resolve(message(secondary)) == role
+            assert backend.client_for(message(secondary)) is backend.client_for(events[role])
+
+        allowed_by_role = {
+            role: {record["slug"] for record in records if ROLES.index(record["minimum_role"]) <= index}
+            for index, role in enumerate(ROLES)
+        }
 
         def test_role(entry):
-            profile, event = entry
-            reader = policy["readers"][profile]
-            assert registry.resolve(event) == Reader(reader["role"], profile)
-            groups = {"public", *reader["groups"]}
-            allowed = {r["slug"] for r in records if groups.intersection(r["groups"])}
+            role, event = entry
+            assert registry.resolve(event) == role
+            allowed = allowed_by_role[role]
             for record in records:
                 slug = record["slug"]
                 data = backend.open(event, slug)
-                assert (data is not None) == (slug in allowed), (profile, "read", slug)
+                assert (data is not None) == (slug in allowed), (role, "read", slug)
                 if data:
-                    assert data["slug"] == slug, (profile, "slug", slug)
+                    assert data["slug"] == slug, (role, "slug", slug)
                 found = matches(backend.search(event, record["marker"], semantic=False))
-                assert (slug in found) == (slug in allowed), (profile, "keyword", slug)
-                assert found <= allowed, (profile, "leak", found - allowed)
+                assert (slug in found) == (slug in allowed), (role, "keyword", slug)
+                assert found <= allowed, (role, "leak", found - allowed)
 
-            if reader["role"] == "management":
-                assert len(allowed) == len(records), (profile, "management coverage")
+            if role == "management":
+                assert len(allowed) == len(records), (role, "management coverage")
                 assert all(doc.lower() + "-whole" in allowed for doc in originals)
-            return profile, {"readable": len(allowed), "denied": len(records) - len(allowed),
+            return role, {"readable": len(allowed), "denied": len(records) - len(allowed),
                              "direct_reads": len(records), "keyword_searches": len(records),
                              "originals": sum(doc.lower() + "-whole" in allowed for doc in originals)}
 
-        with ThreadPoolExecutor(max_workers=6) as pool:
+        with ThreadPoolExecutor(max_workers=len(ROLES)) as pool:
             matrix = dict(pool.map(test_role, events.items()))
 
         semantic = [
             ("buyer", "Как получить заказ самовывозом в зоне выдачи и что подготовить?", "x5-1018-public"),
-            ("cashier", "Порядок передачи смены между кассирами, как оформить пересменку?", "x5-0248-whole"),
-            ("floor", "Сотрудник магазина проверяет товар при приёмке, когда оформить расхождение?", "x5-0627-whole"),
-            ("shift", "Какие полномочия и задачи у начальника смены магазина при открытии и закрытии?", "x5-1023-whole"),
-            ("manager", "Управляющий магазином контролирует первичные документы по закрытию расходов OPEX", "x5-0384-whole"),
-            ("specialist", "Кто получает ежемесячный сводный отчет по сервисным метрикам всех магазинов?", "x5-0340-report"),
+            ("staff", "Порядок передачи смены между кассирами, как оформить пересменку?", "x5-0248-whole"),
+            ("staff", "Сотрудник магазина проверяет товар при приёмке, когда оформить расхождение?", "x5-0627-whole"),
+            ("management", "Какие полномочия и задачи у начальника смены магазина при открытии и закрытии?", "x5-1023-whole"),
+            ("management", "Управляющий магазином контролирует первичные документы по закрытию расходов OPEX", "x5-0384-whole"),
+            ("management", "Кто получает ежемесячный сводный отчет по сервисным метрикам всех магазинов?", "x5-0340-report"),
         ]
         semantic_cases = [] if keyword_only else semantic
-        for profile, question, target in semantic_cases:
-            allowed = {r["slug"] for r in records if {"public", *policy["readers"][profile]["groups"]}.intersection(r["groups"])}
-            found = matches(backend.search(events[profile], question))
-            assert target in found, (profile, "semantic target", target, sorted(found))
-            assert found <= allowed, (profile, "semantic leak", found - allowed)
+        for role, question, target in semantic_cases:
+            allowed = allowed_by_role[role]
+            found = matches(backend.search(events[role], question))
+            assert target in found, (role, "semantic target", target, sorted(found))
+            assert found <= allowed, (role, "semantic leak", found - allowed)
 
         assert backend.open_original(events["buyer"], "X5-1018") is None
-        assert backend.open_original(events["cashier"], "X5-1018")["slug"] == "x5-1018-whole"
+        assert backend.open_original(events["staff"], "X5-1018")["slug"] == "x5-1018-whole"
         assert backend.open(callback, "x5-1023-whole") is None
         assert backend.open(message(21000), "x5-0384-whole")["slug"] == "x5-0384-whole"
-        assert backend.open(message(21003), "x5-0248-whole") is None
+        for event in (events["staff"], message(21003)):
+            for slug in ("x5-0248-whole", "x5-0627-whole", "x5-0610-public"):
+                assert backend.open(event, slug)["slug"] == slug
+            assert backend.open(event, "x5-0340-report") is None
         assert backend.open(message(21001), "x5-0384-whole") is None
         assert backend.open(message(21002), "x5-0384-whole") is None
-        assert backend.open(events["manager"], "x5-0340-report")["slug"] == "x5-0340-report"
-        assert backend.open(events["specialist"], "x5-0340-report")["slug"] == "x5-0340-report"
-        assert backend.open_original(events["shift"], "X5-0164")["frontmatter"]["original_edition_status"] == "архив"
-        assert backend.open_original(events["floor"], "X5-0164") is None
-        assert backend.open_original(events["manager"], "X5-0610")["slug"] == "x5-0610-whole"
-        assert backend.open_original(events["cashier"], "X5-0610") is None
+        assert backend.open(events["management"], "x5-0340-report")["slug"] == "x5-0340-report"
+        assert backend.open_original(events["management"], "X5-0164")["frontmatter"]["original_edition_status"] == "архив"
+        assert backend.open_original(events["staff"], "X5-0164") is None
+        assert backend.open_original(events["management"], "X5-0610")["slug"] == "x5-0610-whole"
+        assert backend.open_original(events["staff"], "X5-0610") is None
 
-        manager_id = events["manager"]["message"]["from"]["id"]
+        manager_id = events["management"]["message"]["from"]["id"]
         with sqlite3.connect(path) as db:
             db.execute("UPDATE telegram_assignments SET revoked_at = ? WHERE telegram_user_id = ?",
                        (int(time.time()), manager_id))
-        assert backend.open(events["manager"], "x5-0384-whole") is None
-        assert backend.open(events["manager"], "x5-1018-public")["slug"] == "x5-1018-public"
+        assert backend.open(events["management"], "x5-0384-whole") is None
+        assert backend.open(events["management"], "x5-1018-public")["slug"] == "x5-1018-public"
 
         return {"source": policy["source_id"], "matrix": matrix, "semantic_cases": len(semantic_cases),
                 "checks": ["Telegram sender instead of chat ID", "menu does not assign roles",
-                           "management across stores", "other-store staff and expiry", "grant must match the role",
+                           "same rights within every tier across stores and functions", "expiry and unknown role",
                            "all management originals", "archive labelled", "revocation"]}
 
 

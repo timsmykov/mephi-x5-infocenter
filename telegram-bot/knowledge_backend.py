@@ -1,5 +1,4 @@
 """Read-only retrieval for trusted Telegram updates."""
-from dataclasses import dataclass
 import json
 import re
 import sqlite3
@@ -9,16 +8,12 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 
-@dataclass(frozen=True)
-class Reader:
-    role: str
-    grant: str
+ROLES = ("buyer", "staff", "management")
 
 
 class ReaderRegistry:
-    def __init__(self, path, site):
+    def __init__(self, path):
         self.path = path
-        self.site = site
 
     def resolve(self, update):
         if "callback_query" in update:
@@ -29,19 +24,18 @@ class ReaderRegistry:
             event = message
         sender_id = event.get("from", {}).get("id")
         if message.get("chat", {}).get("type") != "private" or type(sender_id) is not int:
-            return Reader("buyer", "buyer")
+            return "buyer"
 
         with sqlite3.connect(self.path) as connection:
             assignment = connection.execute(
-                """SELECT role, grant_name FROM telegram_assignments
-                WHERE telegram_user_id = ? AND (role = 'management' OR site = ?)
-                  AND revoked_at IS NULL
+                """SELECT role FROM telegram_assignments
+                WHERE telegram_user_id = ? AND revoked_at IS NULL
                   AND (expires_at IS NULL OR expires_at > ?)""",
-                (sender_id, self.site, int(time.time())),
+                (sender_id, int(time.time())),
             ).fetchone()
-        if not assignment or assignment[0] not in ("staff", "management"):
-            return Reader("buyer", "buyer")
-        return Reader(*assignment)
+        if not assignment or assignment[0] not in ROLES:
+            return "buyer"
+        return assignment[0]
 
 
 class KnowledgeError(RuntimeError):
@@ -134,22 +128,15 @@ class GBrainClient:
 
 
 class KnowledgeBackend:
-    def __init__(self, registry, endpoint, source_id, grants):
+    def __init__(self, registry, endpoint, source_id, tokens):
+        if set(tokens) != set(ROLES) or not all(tokens.values()) or len(set(tokens.values())) != len(ROLES):
+            raise ValueError("Configure one distinct read token per role.")
         self.registry = registry
         self.source_id = source_id
-        self.grants = {
-            name: (role, GBrainClient(endpoint, token))
-            for name, (role, token) in grants.items()
-        }
-        if self.grants["buyer"][0] != "buyer":
-            raise ValueError("The buyer grant must use the buyer role.")
+        self.clients = {role: GBrainClient(endpoint, token) for role, token in tokens.items()}
 
     def client_for(self, update):
-        reader = self.registry.resolve(update)
-        grant = self.grants.get(reader.grant)
-        if grant is None or grant[0] != reader.role:
-            grant = self.grants["buyer"]
-        return grant[1]
+        return self.clients[self.registry.resolve(update)]
 
     def search(self, update, question, *, semantic=True):
         arguments = {"query": question, "source_id": self.source_id, "limit": 10}
