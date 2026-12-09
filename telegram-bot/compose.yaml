@@ -10,9 +10,7 @@ services:
       - ./bot.py:/app/bot.py:ro
       - ./interface.py:/app/interface.py:ro
       - ./telegram_api.py:/app/telegram_api.py:ro
-      - ./rich_message.py:/app/rich_message.py:ro
       - ./avatar.jpg:/app/avatar.jpg:ro
-      - ./fixtures:/app/fixtures:ro
     read_only: true
     tmpfs:
       - /tmp
