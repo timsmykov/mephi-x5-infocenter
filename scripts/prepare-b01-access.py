@@ -19,7 +19,7 @@ def prepare(corpus, output, runtime):
     manifest = {row["id"][3:]: row for row in read_csv(ROOT / "docs/corpus-document-names.csv")}
     b01 = {row["document_id"][3:] for row in read_csv(ROOT / "docs/corpus-access-batches.csv")
            if row["batch_id"] == "B01"}
-    dispositions = [*policy["whole"], *policy["split"], *policy["withheld"]]
+    dispositions = [*policy["whole"], *policy["split"], *policy["manager_only_originals"]]
     if set(dispositions) != b01 or len(dispositions) != len(b01):
         raise ValueError("The access policy must cover each B01 document exactly once.")
 
@@ -32,14 +32,11 @@ def prepare(corpus, output, runtime):
         raw = (corpus / row["canonical_path"]).read_bytes()
         if hashlib.sha256(raw).hexdigest() != row["sha256"]:
             raise ValueError(f"{row['id']}: SHA-256 mismatch.")
-        if key in policy["withheld"]:
-            continue
         lines = raw.decode("utf-8-sig").splitlines()
         title = next(line.lstrip("# ").strip() for line in lines if line.startswith("# "))
-        if key in policy["whole"]:
-            groups = policy["whole"][key]
-            records.append(write_record(output, row, "whole", title, groups, [[1, len(lines)]], raw.decode("utf-8-sig")))
-        else:
+        records.append(write_record(output, row, "whole", title, policy["whole"].get(key, []),
+                                    [[1, len(lines)]], raw.decode("utf-8-sig")))
+        if key in policy["split"]:
             sections = policy["split"][key]
             coverage = [number for _, _, _, spans in sections
                         for start, end in spans for number in range(start, end + 1)]
@@ -54,13 +51,14 @@ def prepare(corpus, output, runtime):
                 raise ValueError(f"{row['id']}: invalid public candidate source ranges.")
             records.append(write_record(output, row, "public", public_title, ["public"], spans, text))
 
-    result = {"source_id": "b01-pilot", "records": records, "withheld": policy["withheld"], "readers": policy["readers"]}
+    result = {"source_id": "b01-pilot", "records": records, "readers": policy["readers"]}
     runtime.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
-    print(f"{len(b01)} originals verified, {len(records)} pilot entries, {len(policy['withheld'])} withheld.")
+    print(f"{len(b01)} originals verified, {len(records)} pilot entries.")
 
 
 def write_record(output, row, suffix, title, groups, spans, text):
     slug = row["id"].lower() + "-" + suffix
+    groups = [*groups, "management-all"]
     frontmatter = {
         "title": title,
         "type": "note",
@@ -68,6 +66,7 @@ def write_record(output, row, suffix, title, groups, spans, text):
         "original_id": row["id"],
         "original_sha256": row["sha256"],
         "original_lines": spans,
+        "original_edition_status": row["status"],
         "pilot_only": True,
     }
     header = "\n".join(f"{key}: {json.dumps(value, ensure_ascii=False)}" for key, value in frontmatter.items())

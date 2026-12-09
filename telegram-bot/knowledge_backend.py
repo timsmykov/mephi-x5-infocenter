@@ -34,7 +34,8 @@ class ReaderRegistry:
         with sqlite3.connect(self.path) as connection:
             assignment = connection.execute(
                 """SELECT role, grant_name FROM telegram_assignments
-                WHERE telegram_user_id = ? AND site = ? AND revoked_at IS NULL
+                WHERE telegram_user_id = ? AND (role = 'management' OR site = ?)
+                  AND revoked_at IS NULL
                   AND (expires_at IS NULL OR expires_at > ?)""",
                 (sender_id, self.site, int(time.time())),
             ).fetchone()
