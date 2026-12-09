@@ -37,6 +37,8 @@ def create_registry(path, accounts):
 
 def run(endpoint, policy, tokens, keyword_only=False):
     records = policy["records"]
+    originals = {record["id"] for record in records if record["slug"].endswith("-whole")}
+    assert len(originals) == 36 and len(records) == 50
     with TemporaryDirectory() as temp:
         path = Path(temp) / "assignments.sqlite3"
         accounts = []
@@ -49,6 +51,7 @@ def run(endpoint, policy, tokens, keyword_only=False):
             (21000, "store-other", "management", "manager", None, None),
             (21001, "store-b01", "management", "manager", int(time.time()) - 60, None),
             (21002, "store-b01", "staff", "manager", None, None),
+            (21003, "store-other", "staff", "cashier", None, None),
         ]
         create_registry(path, accounts)
         registry = ReaderRegistry(path, "store-b01")
@@ -58,7 +61,8 @@ def run(endpoint, policy, tokens, keyword_only=False):
         callback = {"callback_query": {"from": {"id": 20000},
                     "message": {"chat": {"id": 20001, "type": "private"}}, "data": "role:director"}}
         assert registry.resolve(callback) == Reader("buyer", "buyer")
-        assert registry.resolve(message(21000)) == Reader("buyer", "buyer")
+        assert registry.resolve(message(21000)) == Reader("management", "manager")
+        assert registry.resolve(message(21003)) == Reader("buyer", "buyer")
         assert registry.resolve(message(21001)) == Reader("buyer", "buyer")
 
         def test_role(entry):
@@ -77,11 +81,12 @@ def run(endpoint, policy, tokens, keyword_only=False):
                 assert (slug in found) == (slug in allowed), (profile, "keyword", slug)
                 assert found <= allowed, (profile, "leak", found - allowed)
 
-            for key in policy["withheld"]:
-                assert backend.open_original(event, "X5-" + key) is None, (profile, "withheld", key)
+            if reader["role"] == "management":
+                assert len(allowed) == len(records), (profile, "management coverage")
+                assert all(doc.lower() + "-whole" in allowed for doc in originals)
             return profile, {"readable": len(allowed), "denied": len(records) - len(allowed),
                              "direct_reads": len(records), "keyword_searches": len(records),
-                             "withheld_checks": len(policy["withheld"])}
+                             "originals": sum(doc.lower() + "-whole" in allowed for doc in originals)}
 
         with ThreadPoolExecutor(max_workers=6) as pool:
             matrix = dict(pool.map(test_role, events.items()))
@@ -104,11 +109,16 @@ def run(endpoint, policy, tokens, keyword_only=False):
         assert backend.open_original(events["buyer"], "X5-1018") is None
         assert backend.open_original(events["cashier"], "X5-1018")["slug"] == "x5-1018-whole"
         assert backend.open(callback, "x5-1023-whole") is None
-        assert backend.open(message(21000), "x5-0384-whole") is None
+        assert backend.open(message(21000), "x5-0384-whole")["slug"] == "x5-0384-whole"
+        assert backend.open(message(21003), "x5-0248-whole") is None
         assert backend.open(message(21001), "x5-0384-whole") is None
         assert backend.open(message(21002), "x5-0384-whole") is None
-        assert backend.open(events["manager"], "x5-0340-report") is None
+        assert backend.open(events["manager"], "x5-0340-report")["slug"] == "x5-0340-report"
         assert backend.open(events["specialist"], "x5-0340-report")["slug"] == "x5-0340-report"
+        assert backend.open_original(events["shift"], "X5-0164")["frontmatter"]["original_edition_status"] == "архив"
+        assert backend.open_original(events["floor"], "X5-0164") is None
+        assert backend.open_original(events["manager"], "X5-0610")["slug"] == "x5-0610-whole"
+        assert backend.open_original(events["cashier"], "X5-0610") is None
 
         manager_id = events["manager"]["message"]["from"]["id"]
         with sqlite3.connect(path) as db:
@@ -119,7 +129,8 @@ def run(endpoint, policy, tokens, keyword_only=False):
 
         return {"source": policy["source_id"], "matrix": matrix, "semantic_cases": len(semantic_cases),
                 "checks": ["Telegram sender instead of chat ID", "menu does not assign roles",
-                           "other store and expiry", "grant must match the role", "original permissions", "specialized audience", "revocation"]}
+                           "management across stores", "other-store staff and expiry", "grant must match the role",
+                           "all management originals", "archive labelled", "revocation"]}
 
 
 if __name__ == "__main__":
