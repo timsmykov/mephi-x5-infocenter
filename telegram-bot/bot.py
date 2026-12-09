@@ -20,7 +20,6 @@ COMMANDS = [
     {"command": "help", "description": "Как пользоваться ботом"},
     {"command": "examples", "description": "Посмотреть примеры вопросов"},
     {"command": "about", "description": "Узнать о проекте"},
-    {"command": "rich", "description": "Пример форматированного ответа"},
 ]
 HEARTBEAT = Path("/tmp/telegram-poll")
 

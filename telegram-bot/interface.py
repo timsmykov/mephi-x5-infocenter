@@ -1,7 +1,5 @@
 from dataclasses import dataclass
 
-from rich_message import send_demo
-
 DEMO = "Это учебный прототип. Поиск по документам и выполнение операций пока недоступны."
 START = (
     "Инфоцентр X5 × МИФИ\n\n"
@@ -227,12 +225,9 @@ class Interface:
 
         text = message.get("text", "").strip().casefold()
         if text.startswith("/"):
-            command, *args = text.split(maxsplit=1)
+            command = text.split(maxsplit=1)[0]
             text, _, recipient = command.partition("@")
             if recipient and recipient != username:
-                return
-            if text == "/rich":
-                send_demo(api, chat_id, long=args == ["long"])
                 return
             if text == "/start":
                 self.roles.pop(chat_id, None)
