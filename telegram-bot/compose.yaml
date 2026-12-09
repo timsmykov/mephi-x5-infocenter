@@ -1,0 +1,28 @@
+name: mephi-x5-telegram
+services:
+  bot:
+    image: python:3.13-slim
+    command: ["python", "-u", "/app/bot.py"]
+    user: "65534:65534"
+    environment:
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?TELEGRAM_BOT_TOKEN is required}
+    volumes:
+      - ./bot.py:/app/bot.py:ro
+      - ./interface.py:/app/interface.py:ro
+      - ./telegram_api.py:/app/telegram_api.py:ro
+      - ./rich_message.py:/app/rich_message.py:ro
+      - ./avatar.jpg:/app/avatar.jpg:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    restart: on-failure
+    healthcheck:
+      test: ["CMD", "python", "-c", "import pathlib,time; p=pathlib.Path('/tmp/telegram-poll'); raise SystemExit(not p.is_file() or time.time()-p.stat().st_mtime>90)"]
+      interval: 10s
+      timeout: 3s
+      start_period: 45s
+      retries: 3

@@ -1,0 +1,239 @@
+from dataclasses import dataclass
+
+from rich_message import send_demo
+
+DEMO = "Это учебный прототип. Поиск по документам и выполнение операций пока недоступны."
+START = (
+    "Инфоцентр X5 × МИФИ\n\n"
+    "Выберите, с чьей стороны посмотреть сценарии. "
+    "Выбор меняет меню.\n\n"
+    + DEMO
+)
+ABOUT = (
+    "Инфоцентр — учебный проект X5 × МИФИ. "
+    "Будущий Инфоцентр поможет искать ответы по документам и переходить к первоисточникам.\n\n"
+    + DEMO
+)
+
+
+@dataclass(frozen=True)
+class Topic:
+    key: str
+    label: str
+    questions: tuple[str, str]
+    tip: str
+
+
+@dataclass(frozen=True)
+class Role:
+    label: str
+    introduction: str
+    question_tip: str
+    topics: tuple[Topic, ...]
+
+
+ROLES = {
+    "buyer": Role(
+        "Покупатель",
+        "Здесь можно посмотреть, как задавать вопросы о покупках, чеках и возвратах.",
+        "Для вопроса о покупке полезно указать, что произошло и когда.",
+        (
+            Topic(
+                "return", "Возврат и обмен",
+                ("Что делать, если дома заметил, что товар испорчен?",
+                 "Как сформулировать вопрос о возврате, если бумажный чек потерялся?"),
+                "Уточните тип товара, дату покупки и наличие электронного или бумажного чека.",
+            ),
+            Topic(
+                "check", "Чек и оплата",
+                ("Как найти электронный чек?",
+                 "Куда обратиться, если по карте вижу два списания за одну покупку?"),
+                "Укажите, оплачивали ли вы картой или наличными. Номер карты для примера не нужен.",
+            ),
+            Topic(
+                "price", "Цена и скидка",
+                ("Почему цена в чеке отличается от цены на полке?",
+                 "Как уточнить причину, если скидка по акции не отразилась в чеке?"),
+                "Укажите, где видели цену, и опишите условие акции, если оно известно.",
+            ),
+        ),
+    ),
+    "cashier": Role(
+        "Кассир",
+        "Здесь собраны примеры рабочих вопросов про оплату, возвраты и сбои на кассе.",
+        "Для вопроса по кассе полезно указать операцию и этап, на котором возникла проблема.",
+        (
+            Topic(
+                "payment", "Оплата и чек",
+                ("Какая инструкция нужна, если покупатель хочет сменить способ оплаты?",
+                 "Где искать порядок действий, если чек не напечатался после оплаты?"),
+                "Уточните, успела ли пройти оплата и что показала касса.",
+            ),
+            Topic(
+                "return", "Возврат товара",
+                ("Где искать порядок действий для возврата после оплаты картой?",
+                 "Где проверить, какие данные нужны при возврате без бумажного чека?"),
+                "Уточните исходный способ оплаты и есть ли подтверждение покупки.",
+            ),
+            Topic(
+                "incident", "Сбой на кассе",
+                ("Терминал завис во время оплаты. Как найти инструкцию для этой ситуации?",
+                 "Где искать порядок эскалации, если касса перестала открывать смену?"),
+                "Опишите симптомы и укажите, успела ли начаться операция.",
+            ),
+        ),
+    ),
+    "director": Role(
+        "Директор магазина",
+        "Здесь можно посмотреть сценарии по работе магазина, инцидентам и подготовке смен.",
+        "Для управленческого вопроса полезно указать процесс и что требуется найти.",
+        (
+            Topic(
+                "operations", "Работа магазина",
+                ("Где найти актуальный чек-лист открытия магазина?",
+                 "Как найти порядок действий при расхождении в учёте при приёмке?"),
+                "Укажите процесс и нужный этап, например начало смены или приёмка поставки.",
+            ),
+            Topic(
+                "incident", "Инциденты и эскалация",
+                ("Где искать матрицу эскалации при массовом сбое касс?",
+                 "Как найти форму для фиксации нештатной ситуации в торговом зале?"),
+                "Опишите тип события и охват: одна касса, несколько касс или весь магазин.",
+            ),
+            Topic(
+                "team", "Смена и обучение",
+                ("Где искать чек-лист подготовки нового кассира к первой смене?",
+                 "Какие материалы нужны для передачи смены новому ответственному?"),
+                "Укажите должность и этап обучения или передачи смены.",
+            ),
+        ),
+    ),
+}
+
+CHANGE_ROLE = ("Сменить роль", "roles")
+
+
+def role_picker(text=START):
+    return text, [[(role.label, f"role:{key}")] for key, role in ROLES.items()]
+
+
+def role_menu(key, examples=False):
+    role = ROLES[key]
+    intro = (
+        "Выберите тему, чтобы посмотреть примеры вопросов." if examples else role.introduction
+    )
+    text = f"{role.label}\n\n{intro}\n\n{DEMO}"
+    rows = [[(topic.label, f"topic:{key}:{topic.key}")] for topic in role.topics]
+    return text, rows + [[("Помощь", "help"), CHANGE_ROLE]]
+
+
+def topic_page(key, topic):
+    questions = "\n".join(f"• {question}" for question in topic.questions)
+    text = (
+        f"{ROLES[key].label} · {topic.label}\n\n"
+        f"Примеры вопросов\n{questions}\n\n{topic.tip}\n\n{DEMO}"
+    )
+    return text, [[("К меню роли", f"role:{key}"), CHANGE_ROLE]]
+
+
+def help_page(key):
+    text = (
+        "Выберите роль, затем откройте тему. В каждой теме есть примеры вопросов "
+        "и подсказка, какие детали стоит уточнить.\n\n"
+        "Команда /start снова открывает выбор роли.\n\n"
+        + DEMO
+    )
+    if key:
+        return text, [[("К меню роли", f"role:{key}"), CHANGE_ROLE]]
+    return role_picker(text)
+
+
+def reply_markup(rows):
+    return {
+        "inline_keyboard": [
+            [{"text": title, "callback_data": data} for title, data in row] for row in rows
+        ]
+    }
+
+
+def message_page(text, key):
+    if text == "/start":
+        return role_picker()
+    if text == "/help":
+        return help_page(key)
+    if text == "/about":
+        if key:
+            return ABOUT, [[("К меню роли", f"role:{key}"), CHANGE_ROLE]]
+        return role_picker(ABOUT)
+    if text == "/examples":
+        if key:
+            return role_menu(key, examples=True)
+        return role_picker("Выберите роль, чтобы посмотреть примеры вопросов.\n\n" + DEMO)
+    if key:
+        role = ROLES[key]
+        return (
+            f"{DEMO}\n\n{role.question_tip}",
+            [[("Посмотреть примеры", f"role:{key}"), CHANGE_ROLE]],
+        )
+    return role_picker(f"{DEMO}\n\nВыберите роль, чтобы посмотреть примеры вопросов.")
+
+
+class Interface:
+    def __init__(self):
+        # The selected role is only a display preference for the lifetime of the process.
+        self.roles = {}
+
+    def callback_page(self, data, chat_id):
+        key = self.roles.get(chat_id)
+        if data == "roles":
+            self.roles.pop(chat_id, None)
+            return role_picker()
+        if data == "help":
+            return help_page(key)
+        parts = data.split(":")
+        if len(parts) == 2 and parts[0] == "role" and parts[1] in ROLES:
+            self.roles[chat_id] = parts[1]
+            return role_menu(parts[1])
+        if len(parts) == 3 and parts[0] == "topic" and parts[1] == key:
+            for topic in ROLES[key].topics:
+                if topic.key == parts[2]:
+                    return topic_page(key, topic)
+        # Buttons in an old message can refer to an earlier choice.
+        return role_menu(key) if key else role_picker()
+
+    def handle(self, api, username, update):
+        callback = update.get("callback_query", {})
+        message = callback.get("message", {}) if callback else update.get("message", {})
+        chat = message.get("chat", {})
+        if chat.get("type") != "private":
+            return
+
+        chat_id = chat["id"]
+        if callback:
+            api.call("answerCallbackQuery", {"callback_query_id": callback["id"]})
+            text, rows = self.callback_page(callback.get("data", ""), chat_id)
+            if text == message.get("text") and reply_markup(rows) == message.get("reply_markup"):
+                return
+            api.call(
+                "editMessageText",
+                {
+                    "chat_id": chat_id,
+                    "message_id": message["message_id"],
+                    "text": text,
+                    "reply_markup": reply_markup(rows),
+                },
+            )
+            return
+
+        text = message.get("text", "").strip().casefold()
+        if text.startswith("/"):
+            text, _, recipient = text.split(maxsplit=1)[0].partition("@")
+            if recipient and recipient != username:
+                return
+            if text == "/rich":
+                send_demo(api, chat_id)
+                return
+            if text == "/start":
+                self.roles.pop(chat_id, None)
+        answer, rows = message_page(text, self.roles.get(chat_id))
+        api.call("sendMessage", {"chat_id": chat_id, "text": answer, "reply_markup": reply_markup(rows)})
