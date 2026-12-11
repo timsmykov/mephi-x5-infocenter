@@ -238,9 +238,10 @@ class CombinedSearchTests(unittest.TestCase):
             backend = KnowledgeBackend(registry, "http://example.test", "main", keys, extra_sources={
                 "b01": {role: "b01-" + key for role, key in keys.items()},
             })
-        found = backend.search({}, "Вопрос", limit=2)
+        found = backend.search({}, "Вопрос", limit=2, types=["note"])
         self.assertEqual([row["slug"] for row in found], ["one", "two"])
         self.assertEqual([call.args[1]["source_id"] for call in client.call.call_args_list], ["main", "b01"])
+        self.assertTrue(all(call.args[1]["types"] == ["note"] for call in client.call.call_args_list))
 
 
 if __name__ == "__main__":

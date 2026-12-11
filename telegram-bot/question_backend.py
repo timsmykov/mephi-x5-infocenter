@@ -55,7 +55,7 @@ class QuestionBackend:
                     yield {"id": slug, "condition": fields[1], "answer": answer}
 
     def search_rows(self, update, query):
-        found = self.knowledge.search(update, query)
+        found = self.knowledge.search(update, query, types=["note"])
         return found["results"] if isinstance(found, dict) else found
 
     def chunks(self, rows, titles):

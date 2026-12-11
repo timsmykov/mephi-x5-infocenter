@@ -140,11 +140,13 @@ class KnowledgeBackend:
     def client_for(self, update):
         return self.clients_by_source[self.source_id][self.registry.resolve(update)]
 
-    def search(self, update, question, *, semantic=True, limit=25):
+    def search(self, update, question, *, semantic=True, limit=25, types=None):
         role = self.registry.resolve(update)
 
         def lookup(source, clients):
             arguments = {"query": question, "source_id": source, "limit": limit}
+            if types is not None:
+                arguments["types"] = types
             if not semantic:
                 arguments["match"] = "keyword"
             return clients[role].call("query" if semantic else "search", arguments)
