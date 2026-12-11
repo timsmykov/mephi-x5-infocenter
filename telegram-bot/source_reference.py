@@ -18,15 +18,6 @@ class Citation:
     def chunk_key(self):
         return f"{self.slug}#{self.chunk_id}"
 
-    def url(self, username, *, snapshot=False):
-        if not re.fullmatch(r"[a-z0-9_]{5,32}", username or ""):
-            return None
-        mode = "snap" if snapshot else "src"
-        payload = f"{mode}_{self.source_id}_{self.slug}_{self.chunk_id}"
-        if len(payload) <= 64 and REFERENCE.fullmatch(payload):
-            return f"https://t.me/{username}?start={payload}"
-        return None
-
 
 def excerpt_preview(title, text):
     from PIL import Image, ImageDraw, ImageFont
