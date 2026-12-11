@@ -68,6 +68,7 @@ class AnswerLengthTests(unittest.TestCase):
 class TelegramAnswerTests(unittest.TestCase):
     def test_private_question_uses_backend_and_renders_safely(self):
         backend = Mock()
+        backend.knowledge.registry.resolve.return_value = "staff"
         backend.answer.return_value = Answer("Режим <обычный>", ("Регламент",))
         api = Mock()
         ui = Interface(backend)
@@ -82,6 +83,40 @@ class TelegramAnswerTests(unittest.TestCase):
         self.assertIn("&lt;обычный&gt;", fields["rich_message"]["html"])
         self.assertIn("<footer>Источники · Регламент</footer>", fields["rich_message"]["html"])
 
+    def test_source_footer_depends_on_actual_reader_for_same_question(self):
+        for role in ("buyer", "staff", "management"):
+            with self.subTest(role=role):
+                backend = Mock()
+                backend.knowledge.registry.resolve.return_value = role
+                source = Citation("test", "pickup", 1, "Памятка покупателя")
+                backend.answer.return_value = Answer("Заказ можно забрать. [[pickup#1]]", (source,))
+                ui = Interface(backend)
+                ui.callback_page("role:director" if role == "buyer" else "role:buyer", 42)
+                event = {"message": {"chat": {"id": 42, "type": "private"}, "from": {"id": 42},
+                                     "text": "Где забрать заказ?", "message_id": 25}}
+                api = Mock()
+                api.call.side_effect = [True, {"message_id": 26}]
+                ui.handle(api, "bot", event)
+                html = api.call.call_args.args[1]["rich_message"]["html"]
+                self.assertIn("Заказ можно забрать.", html)
+                self.assertEqual("Источники · Памятка покупателя" in html, role != "buyer")
+                self.assertNotIn("[[pickup#1]]", html)
+                context = ui.dialog.context((42, 42), 26)
+                self.assertEqual(context.sources, (source,))
+
+    def test_buyer_cannot_use_old_source_toggle(self):
+        backend = Mock()
+        backend.knowledge.registry.resolve.return_value = "buyer"
+        ui = Interface(backend)
+        api = Mock()
+        event = {"callback_query": {"id": "test", "data": "settings:sources", "from": {"id": 42},
+                                   "message": {"chat": {"id": 42, "type": "private"}, "message_id": 17}}}
+        ui.handle(api, "bot", event)
+        backend.knowledge.registry.resolve.assert_called_once_with(event)
+        keyboard = api.call.call_args.args[1]["reply_markup"]["inline_keyboard"]
+        self.assertNotIn("settings:sources", str(keyboard))
+        self.assertTrue(ui.preferences_for(42)[1])
+
     def test_rich_error_falls_back_to_plain_text(self):
         backend = Mock()
         backend.answer.return_value = Answer("Ответ")
@@ -94,11 +129,12 @@ class TelegramAnswerTests(unittest.TestCase):
 
     def test_timing_uses_telegram_send_date_even_if_sources_are_hidden(self):
         backend = Mock()
+        backend.knowledge.registry.resolve.return_value = "management"
         backend.answer.return_value = Answer("Ответ", ("Закрытая подпись",))
         api = Mock()
         api.call.side_effect = [True, {"message_id": 7, "date": 104}, True]
         interface = Interface(backend)
-        interface.callback_page("settings:sources", 42)
+        interface.callback_page("settings:sources", 42, role="management")
         event = {"message": {"chat": {"id": 42, "type": "private"}, "from": {"id": 42},
                              "date": 100, "text": "Вопрос"}}
         with patch("answer_format.time", return_value=103.8):

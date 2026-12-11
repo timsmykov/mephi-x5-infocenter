@@ -11,6 +11,7 @@ from menus import (HOME_ACTIONS, ROLES, START, help_page, message_page, reply_ma
 from source_reference import Citation, REFERENCE, excerpt_preview
 
 LOGGER = logging.getLogger(__name__)
+SOURCE_ROLES = ("staff", "management")
 
 class Interface:
     def __init__(self, backend=None, preferences_path=":memory:"):
@@ -33,34 +34,44 @@ class Interface:
         ).fetchone()
         return row or (True, True)
 
-    def settings_page(self, chat_id):
-        streaming, sources = self.preferences_for(chat_id)
-        return "Настройки ответа", [
-            [("Показ по мере набора: " + ("вкл" if streaming else "выкл"), "settings:streaming")],
-            [("Подпись с источниками: " + ("вкл" if sources else "выкл"), "settings:sources")],
-            [("Назад", "home")],
-        ]
+    def reader_role(self, update):
+        if self.backend:
+            try:
+                return self.backend.knowledge.registry.resolve(update)
+            except RegistryError:
+                LOGGER.warning("Role registry unavailable while rendering Telegram response")
+        return "buyer"
 
-    def callback_page(self, data, chat_id):
+    def settings_page(self, chat_id, role):
+        streaming, sources = self.preferences_for(chat_id)
+        rows = [[("Показ по мере набора: " + ("вкл" if streaming else "выкл"), "settings:streaming")]]
+        if role in SOURCE_ROLES:
+            rows.append([("Подпись с источниками: " + ("вкл" if sources else "выкл"), "settings:sources")])
+        rows.append([("Назад", "home")])
+        return "Настройки ответа", rows
+
+    def callback_page(self, data, chat_id, *, role="buyer"):
         key = self.roles.get(chat_id)
         if data == "home":
             return START, HOME_ACTIONS
         if data == "examples":
             return message_page("/examples", key)
         if data == "settings":
-            return self.settings_page(chat_id)
+            return self.settings_page(chat_id, role)
         if data in ("settings:streaming", "settings:sources"):
             streaming, sources = self.preferences_for(chat_id)
             if data == "settings:streaming":
                 streaming = not streaming
-            else:
+            elif role in SOURCE_ROLES:
                 sources = not sources
+            else:
+                return self.settings_page(chat_id, role)
             with self.preferences:
                 self.preferences.execute("""
                     INSERT INTO preferences VALUES (?, ?, ?)
                     ON CONFLICT(chat_id) DO UPDATE SET streaming=excluded.streaming, sources=excluded.sources
                 """, (chat_id, streaming, sources))
-            return self.settings_page(chat_id)
+            return self.settings_page(chat_id, role)
         if data == "roles":
             self.roles.pop(chat_id, None)
             return role_picker()
@@ -90,16 +101,18 @@ class Interface:
             send_answer(api, chat_id, "Фрагмент недоступен. Возможно, изменились права или редакция документа.",
                         [], question_date=date)
             return True
-        title = page.get("title") or slug
+        can_show_sources = self.reader_role(update) in SOURCE_ROLES
+        title = (page.get("title") or slug) if can_show_sources else "Фрагмент документа"
         body = page["window"]["text"]
         ref = Citation(source_id, slug, int(chunk_id), title)
         if mode == "snap":
-            send_answer(api, chat_id, title, [ref], question_date=date, picture=excerpt_preview(title, body))
+            sources = [ref] if can_show_sources and self.preferences_for(chat_id)[1] else []
+            send_answer(api, chat_id, title, sources, question_date=date, picture=excerpt_preview(title, body))
         else:
             send_answer(api, chat_id, title + "\n\n" + body, [], question_date=date)
         return True
 
-    def picture_for(self, update, question, sources):
+    def picture_for(self, update, question, sources, *, disclose_source):
         if not re.search(r"\b(?:скриншот\w*|снимок\s+(?:документ\w*|фрагмент\w*))", question, re.I):
             return None
         for ref in sources:
@@ -109,7 +122,8 @@ class Interface:
                 except (KnowledgeError, RegistryError):
                     continue
                 if page:
-                    return excerpt_preview(ref.title, page["window"]["text"])
+                    title = ref.title if disclose_source else "Фрагмент документа"
+                    return excerpt_preview(title, page["window"]["text"])
         return None
 
     def answer_question(self, api, update, message, text):
@@ -131,7 +145,7 @@ class Interface:
             if draft.available:
                 options["on_preview"] = draft.preview
         try:
-            role = self.backend.knowledge.registry.resolve(update) if can_record else None
+            role = self.backend.knowledge.registry.resolve(update)
             if context and context.role == role:
                 options["context"] = context
             else:
@@ -151,8 +165,10 @@ class Interface:
         if result.choices:
             choices = "\n".join(f"{number}. {choice}" for number, choice in enumerate(result.choices, 1))
             answer += f"\n\n{choices}\n\nОтветьте номером или напишите свой вариант."
-        picture = self.picture_for(update, text, result.sources)
-        sent = send_answer(api, chat_id, answer, result.sources if show_sources else [],
+        disclose_source = role in SOURCE_ROLES
+        picture = self.picture_for(update, text, result.sources, disclose_source=disclose_source)
+        visible_sources = result.sources if disclose_source and show_sources else []
+        sent = send_answer(api, chat_id, answer, visible_sources,
                            question_date=date, picture=picture)
         if can_record and sent:
             questions = context.questions if context else ()
@@ -176,7 +192,9 @@ class Interface:
         chat_id = chat["id"]
         if callback:
             api.call("answerCallbackQuery", {"callback_query_id": callback["id"]})
-            text, rows = self.callback_page(callback.get("data", ""), chat_id)
+            data = callback.get("data", "")
+            role = self.reader_role(update) if data.startswith("settings") else "buyer"
+            text, rows = self.callback_page(data, chat_id, role=role)
             if text == message.get("text") and reply_markup(rows) == message.get("reply_markup"):
                 return
             api.call(
@@ -204,6 +222,9 @@ class Interface:
         elif text and self.backend:
             self.answer_question(api, update, message, text)
             return
-        answer, rows = self.settings_page(chat_id) if text == "/settings" else message_page(text, self.roles.get(chat_id))
+        if text == "/settings":
+            answer, rows = self.settings_page(chat_id, self.reader_role(update))
+        else:
+            answer, rows = message_page(text, self.roles.get(chat_id))
         send_timed(api, "sendMessage", {"chat_id": chat_id, "reply_markup": reply_markup(rows)}, message.get("date"),
                    lambda timing: {"text": answer + (f"\n\n{timing}" if timing else "")})
