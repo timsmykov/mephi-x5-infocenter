@@ -68,7 +68,7 @@ class QuestionBackend:
                 titles[chunk] = row.get("title") or slug
                 yield {"id": chunk, "text": text}
 
-    def answer(self, update, question):
+    def answer(self, update, question, *, on_preview=None):
         found = self.search_rows(update, question)
         titles = {}
         evidence = list(self.chunks(found, titles))
@@ -84,8 +84,9 @@ class QuestionBackend:
             return selected["answer"], [faq[selected["id"]]]
         if not evidence:
             return NO_EVIDENCE, []
+        options = {"on_preview": on_preview} if on_preview is not None else {}
         result, _ = self.models.generate(question, evidence, effort=DEFAULT_EFFORT, budget=DEFAULT_BUDGET,
-                                         allow_followup=True)
+                                         allow_followup=True, **options)
         if result["kind"] == "no_evidence":
             query = " ".join(result.get("search_query", "").split())
             if query and len(query) <= 300 and query.casefold() != " ".join(question.split()).casefold():
@@ -93,7 +94,7 @@ class QuestionBackend:
                     extra = list(islice(self.chunks(self.search_rows(update, query), titles), 10))
                     if extra:
                         result, _ = self.models.generate(question, evidence + extra,
-                                                         effort=DEFAULT_EFFORT, budget=DEFAULT_BUDGET)
+                                                         effort=DEFAULT_EFFORT, budget=DEFAULT_BUDGET, **options)
                 except (KnowledgeError, ModelRequestError):
                     LOGGER.warning("Follow-up unavailable. Returning the first grounded result.")
         return result["answer"] or NO_EVIDENCE, list(dict.fromkeys(titles[source] for source in result["sources"]))

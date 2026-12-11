@@ -1,20 +1,16 @@
 import logging
 from dataclasses import dataclass
-from sqlite3 import Error as RegistryError
+from sqlite3 import Error as RegistryError, connect
 
-from answer_format import send_answer
+from answer_format import AnswerDraft, send_answer
 from answer_models import ModelRequestError
 from knowledge_backend import KnowledgeError
 
 LOGGER = logging.getLogger(__name__)
 
 DEMO = "Это учебный прототип. Выбор сценария меняет меню. Доступ к документам определяется по вашему Telegram ID."
-START = (
-    "Инфоцентр X5 × МИФИ\n\n"
-    "Выберите, с чьей стороны посмотреть сценарии. "
-    "Выбор меняет меню.\n\n"
-    + "Можно сразу отправить вопрос обычным сообщением."
-)
+START = "Инфоцентр X5 × МИФИ\n\nНапишите вопрос о документах или рабочих процедурах."
+HOME_ACTIONS = [[("Примеры", "examples"), ("Настройки", "settings")]]
 ABOUT = (
     "Инфоцентр — учебный проект X5 × МИФИ. "
     "Инфоцентр ищет ответы в доступных вам документах учебной базы.\n\n"
@@ -143,15 +139,11 @@ def topic_page(key, topic):
 
 
 def help_page(key):
-    text = (
-        "Выберите роль, затем откройте тему. В каждой теме есть примеры вопросов "
-        "и подсказка, какие детали стоит уточнить.\n\n"
-        "Команда /start снова открывает выбор роли.\n\n"
-        + DEMO
+    return (
+        "Напишите вопрос обычным сообщением. Для точного ответа укажите процесс, магазин или РЦ, если это важно.\n\n"
+        "В «Примерах» можно посмотреть, о чём спросить. В «Настройках» можно управлять показом ответа и источников.",
+        HOME_ACTIONS,
     )
-    if key:
-        return text, [[("К меню роли", f"role:{key}"), CHANGE_ROLE]]
-    return role_picker(text)
 
 
 def reply_markup(rows):
@@ -164,7 +156,7 @@ def reply_markup(rows):
 
 def message_page(text, key):
     if text == "/start":
-        return role_picker()
+        return START, HOME_ACTIONS
     if text == "/help":
         return help_page(key)
     if text == "/about":
@@ -185,13 +177,53 @@ def message_page(text, key):
 
 
 class Interface:
-    def __init__(self, backend=None):
-        # The selected role is only a display preference for the lifetime of the process.
+    def __init__(self, backend=None, preferences_path=":memory:"):
         self.roles = {}
         self.backend = backend
+        self.preferences = connect(preferences_path)
+        with self.preferences:
+            self.preferences.execute("""
+                CREATE TABLE IF NOT EXISTS preferences (
+                    chat_id INTEGER PRIMARY KEY,
+                    streaming INTEGER NOT NULL,
+                    sources INTEGER NOT NULL
+                )
+            """)
+
+    def preferences_for(self, chat_id):
+        row = self.preferences.execute(
+            "SELECT streaming, sources FROM preferences WHERE chat_id=?", (chat_id,),
+        ).fetchone()
+        return row or (True, True)
+
+    def settings_page(self, chat_id):
+        streaming, sources = self.preferences_for(chat_id)
+        return "Настройки ответа", [
+            [("Показ по мере набора: " + ("вкл" if streaming else "выкл"), "settings:streaming")],
+            [("Подпись с источниками: " + ("вкл" if sources else "выкл"), "settings:sources")],
+            [("Назад", "home")],
+        ]
 
     def callback_page(self, data, chat_id):
         key = self.roles.get(chat_id)
+        if data == "home":
+            return START, HOME_ACTIONS
+        if data == "examples":
+            return message_page("/examples", key)
+        if data == "settings":
+            return self.settings_page(chat_id)
+        if data in ("settings:streaming", "settings:sources"):
+            streaming, sources = self.preferences_for(chat_id)
+            if data == "settings:streaming":
+                streaming = not streaming
+            else:
+                sources = not sources
+            with self.preferences:
+                self.preferences.execute("""
+                    INSERT INTO preferences VALUES (?, ?, ?)
+                    ON CONFLICT(chat_id) DO UPDATE SET streaming=excluded.streaming, sources=excluded.sources
+                """, (chat_id, streaming, sources))
+            return self.settings_page(chat_id)
         if data == "roles":
             self.roles.pop(chat_id, None)
             return role_picker()
@@ -241,13 +273,21 @@ class Interface:
             if text == "/start":
                 self.roles.pop(chat_id, None)
         elif text and self.backend:
+            streaming, show_sources = self.preferences_for(chat_id)
+            draft = AnswerDraft(api, chat_id, message.get("message_id") or update.get("update_id") or 1)
+            options = {}
+            if streaming:
+                draft.thinking()
+                if draft.available:
+                    options["on_preview"] = draft.preview
             try:
-                answer, sources = self.backend.answer(update, text)
+                answer, sources = self.backend.answer(update, text, **options)
             except (KnowledgeError, ModelRequestError, RegistryError) as error:
                 LOGGER.warning("Question backend unavailable (%s)", type(error).__name__)
-                api.call("sendMessage", {"chat_id": chat_id, "text": "Не удалось получить ответ. Попробуйте позже."})
-                return
-            send_answer(api, chat_id, answer, sources)
+                answer, sources = "Не удалось получить ответ. Попробуйте позже.", []
+            finally:
+                draft.stop()
+            send_answer(api, chat_id, answer, sources if show_sources else [])
             return
-        answer, rows = message_page(text, self.roles.get(chat_id))
+        answer, rows = self.settings_page(chat_id) if text == "/settings" else message_page(text, self.roles.get(chat_id))
         api.call("sendMessage", {"chat_id": chat_id, "text": answer, "reply_markup": reply_markup(rows)})

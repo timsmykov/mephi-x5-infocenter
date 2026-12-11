@@ -17,7 +17,8 @@ SHORT_DESCRIPTION = (
     "Прототип X5 × МИФИ. Сценарии покупателя, кассира и директора магазина."
 )
 COMMANDS = [
-    {"command": "start", "description": "Выбрать или сменить роль"},
+    {"command": "start", "description": "Открыть Инфоцентр"},
+    {"command": "settings", "description": "Настроить показ ответа и источников"},
     {"command": "help", "description": "Как пользоваться ботом"},
     {"command": "examples", "description": "Посмотреть примеры вопросов"},
     {"command": "about", "description": "Узнать о проекте"},
@@ -36,7 +37,7 @@ def identity(api):
 def poll(api):
     info = identity(api)
     username = info["username"].casefold()
-    interface = Interface(from_environment())
+    interface = Interface(from_environment(), os.environ.get("X5_PREFERENCES_DB", ":memory:"))
     offset = 0
     ready = False
     while True:

@@ -11,12 +11,18 @@ services:
       X5_GBRAIN_B01_BUYER_TOKEN: ${X5_GBRAIN_B01_BUYER_TOKEN:-}
       X5_GBRAIN_B01_STAFF_TOKEN: ${X5_GBRAIN_B01_STAFF_TOKEN:-}
       X5_GBRAIN_B01_MANAGEMENT_TOKEN: ${X5_GBRAIN_B01_MANAGEMENT_TOKEN:-}
+      X5_PREFERENCES_DB: /run/x5-preferences/preferences.sqlite3
       X5_ROLE_REGISTRY: /run/x5-access/roles.sqlite3
     volumes:
       - type: bind
         source: ${X5_ROLE_DIRECTORY:?X5_ROLE_DIRECTORY is required}
         target: /run/x5-access
         read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${X5_PREFERENCES_DIRECTORY:?X5_PREFERENCES_DIRECTORY is required}
+        target: /run/x5-preferences
         bind:
           create_host_path: false
     networks:

@@ -1,8 +1,11 @@
+import io
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
-from answer_models import AnswerModels, ModelRequestError
+from answer_models import AnswerModels, ModelRequestError, grounded_preview, read_response_stream
 
 from interface import Interface, ROLES
 from knowledge_backend import KnowledgeBackend
@@ -68,17 +71,19 @@ class TelegramAnswerTests(unittest.TestCase):
         ui.callback_page("role:director", 42)
         update = {"message": {"chat": {"id": 42, "type": "private"}, "from": {"id": 42}, "text": "Что с РЦ?"}}
         ui.handle(api, "bot", update)
-        backend.answer.assert_called_once_with(update, "Что с РЦ?")
+        self.assertEqual(backend.answer.call_args.args, (update, "Что с РЦ?"))
+        self.assertTrue(callable(backend.answer.call_args.kwargs["on_preview"]))
+        self.assertIn("<tg-thinking>", api.call.call_args_list[0].args[1]["rich_message"]["html"])
         method, fields = api.call.call_args.args
         self.assertEqual(method, "sendRichMessage")
         self.assertIn("&lt;обычный&gt;", fields["rich_message"]["html"])
-        self.assertIn("Регламент", fields["rich_message"]["html"])
+        self.assertIn("<footer>Источники · Регламент</footer>", fields["rich_message"]["html"])
 
     def test_rich_error_falls_back_to_plain_text(self):
         backend = Mock()
         backend.answer.return_value = ("Ответ", [])
         api = Mock()
-        api.call.side_effect = [ApiError("sendRichMessage", 400), None]
+        api.call.side_effect = [True, ApiError("sendRichMessage", 400), None]
         Interface(backend).handle(api, "bot", {
             "message": {"chat": {"id": 42, "type": "private"}, "from": {"id": 42}, "text": "Вопрос"}
         })
@@ -116,6 +121,42 @@ class TelegramAnswerTests(unittest.TestCase):
         self.assertEqual(QuestionBackend(knowledge, models).answer({}, "Вопрос"), ("Источника не хватает", ["one"]))
         self.assertEqual(knowledge.search.call_count, 2)
         self.assertEqual(models.generate.call_count, 1)
+
+
+class StreamingTests(unittest.TestCase):
+    def test_partial_json_requires_authorized_citations(self):
+        value = '{"kind":"answer","sources":["ok"],"answer":"Строка\\nШаг 1'
+        self.assertEqual(grounded_preview(value, {"ok"}), "Строка\nШаг 1")
+        self.assertEqual(grounded_preview(value, {"different"}), "")
+        self.assertEqual(grounded_preview(value.replace("answer", "no_evidence", 1), {"ok"}), "")
+
+    def test_sse_deltas_are_forwarded_before_completion(self):
+        events = [
+            {"type": "response.output_text.delta", "delta": "Первый "},
+            {"type": "response.output_text.delta", "delta": "текст"},
+            {"type": "response.completed", "response": {"status": "completed"}},
+        ]
+        data = io.BytesIO(b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in events))
+        preview = []
+        self.assertEqual(read_response_stream(data, preview.append), {"status": "completed"})
+        self.assertEqual(preview, ["Первый ", "Первый текст"])
+
+    def test_start_has_no_role_gate_and_settings_survive_reopening(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "preferences.sqlite3"
+            interface = Interface(preferences_path=path)
+            api = Mock()
+            interface.handle(api, "bot", {"message": {"chat": {"id": 42, "type": "private"}, "text": "/start"}})
+            fields = api.call.call_args.args[1]
+            self.assertIn("Напишите вопрос", fields["text"])
+            callbacks = [button["callback_data"] for row in fields["reply_markup"]["inline_keyboard"] for button in row]
+            self.assertEqual(callbacks, ["examples", "settings"])
+            interface.callback_page("settings:streaming", 42)
+            interface.preferences.close()
+            reopened = Interface(preferences_path=path)
+            self.assertEqual(reopened.preferences_for(42), (False, True))
+            self.assertEqual(reopened.preferences_for(43), (True, True))
+            reopened.preferences.close()
 
 
 class CombinedSearchTests(unittest.TestCase):
