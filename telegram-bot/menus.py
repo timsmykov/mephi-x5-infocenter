@@ -1,15 +1,14 @@
 """Static navigation and examples for the Telegram interface."""
 from dataclasses import dataclass
+from pathlib import Path
+
+from answer_format import render_body
 
 
 DEMO = "Это учебный прототип. Выбор сценария меняет меню. Доступ к документам определяется по вашему Telegram ID."
 START = "Инфоцентр X5 × МИФИ\n\nНапишите вопрос о документах или рабочих процедурах."
-HOME_ACTIONS = [[("Примеры", "examples"), ("Настройки", "settings")]]
-ABOUT = (
-    "Инфоцентр — учебный проект X5 × МИФИ. "
-    "Инфоцентр ищет ответы в доступных вам документах учебной базы.\n\n"
-    + DEMO
-)
+HOME_ACTIONS = [[("Примеры", "examples"), ("Настройки", "settings")], [("Об Инфоцентре", "help")]]
+GUIDE = render_body(Path(__file__).with_name("user-guide.md").read_text(encoding="utf-8"), rich=False)
 
 
 @dataclass(frozen=True)
@@ -132,12 +131,8 @@ def topic_page(key, topic):
     return text, [[("К меню роли", f"role:{key}"), CHANGE_ROLE]]
 
 
-def help_page(key):
-    return (
-        "Напишите вопрос обычным сообщением. Для точного ответа укажите процесс, магазин или РЦ, если это важно.\n\n"
-        "В «Примерах» можно посмотреть, о чём спросить. В «Настройках» можно изменить оформление ответа.",
-        HOME_ACTIONS,
-    )
+def help_page():
+    return GUIDE, [[("Примеры", "examples"), ("Настройки", "settings")], [("Назад", "home")]]
 
 
 def reply_markup(rows):
@@ -151,12 +146,8 @@ def reply_markup(rows):
 def message_page(text, key):
     if text == "/start":
         return START, HOME_ACTIONS
-    if text == "/help":
-        return help_page(key)
-    if text == "/about":
-        if key:
-            return ABOUT, [[("К меню роли", f"role:{key}"), CHANGE_ROLE]]
-        return role_picker(ABOUT)
+    if text in ("/help", "/about"):
+        return help_page()
     if text == "/examples":
         if key:
             return role_menu(key, examples=True)

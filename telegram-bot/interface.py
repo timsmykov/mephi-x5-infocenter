@@ -14,6 +14,16 @@ from support import Support
 LOGGER = logging.getLogger(__name__)
 SOURCE_ROLES = ("staff", "management")
 
+GUIDE_REQUEST = re.compile(
+    r"(?:что (?:это (?:вообще )?за|такое) (?:система|бот|инфоцентр|база знаний)(?: [xх]5(?: мифи)?)?"
+    r"(?: и зачем (?:она нужна|он нужен))?(?: (?:и )?как (?:этим|им|ей) пользоваться)?"
+    r"|как пользоваться (?:этим ботом|ботом|инфоцентром(?: [xх]5)?)"
+    r"|расскажи (?:о себе|об инфоцентре(?: [xх]5)?|про инфоцентр(?: [xх]5)?)"
+    r"|кто ты|что ты умеешь|зачем нужен инфоцентр(?: [xх]5)?"
+    r"|система которой я сейчас пользуюсь инфоцентр(?: [xх]5)?)"
+)
+
+
 class Interface:
     def __init__(self, backend=None, preferences_path=":memory:"):
         self.roles = {}
@@ -78,7 +88,7 @@ class Interface:
             self.roles.pop(chat_id, None)
             return role_picker()
         if data == "help":
-            return help_page(key)
+            return help_page()
         parts = data.split(":")
         if len(parts) == 2 and parts[0] == "role" and parts[1] in ROLES:
             self.roles[chat_id] = parts[1]
@@ -231,9 +241,16 @@ class Interface:
                 if self.backend and self.open_reference(api, update, chat_id, message.get("date"), payload.strip()):
                     return
                 self.roles.pop(chat_id, None)
-        elif text and self.backend:
-            self.answer_question(api, update, message, text)
-            return
+        elif text:
+            normalized = " ".join(re.findall(r"[а-яёa-z0-9]+", text.casefold()))
+            if GUIDE_REQUEST.fullmatch(normalized):
+                sender = message.get("from", {}).get("id")
+                if type(sender) is int:
+                    self.dialog.clear_pending((chat_id, sender))
+                text = "/about"
+            elif self.backend:
+                self.answer_question(api, update, message, text)
+                return
         if text == "/settings":
             answer, rows = self.settings_page(chat_id, self.reader_role(update))
         else:

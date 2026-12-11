@@ -14,6 +14,7 @@ services:
       - ./dialog.py:/app/dialog.py:ro
       - ./support.py:/app/support.py:ro
       - ./menus.py:/app/menus.py:ro
+      - ./user-guide.md:/app/user-guide.md:ro
       - ./question_backend.py:/app/question_backend.py:ro
       - ./knowledge_backend.py:/app/knowledge_backend.py:ro
       - ./answer_models.py:/app/answer_models.py:ro
