@@ -167,6 +167,23 @@ class KnowledgeBackend:
                     raise
         return None
 
+    def open_chunk(self, update, source_id, slug, chunk_id):
+        clients = self.clients_by_source.get(source_id)
+        if not clients:
+            return None
+        role = self.registry.resolve(update)
+        try:
+            page = clients[role].call("get_page", {
+                "slug": slug, "source_id": source_id, "around_chunk_id": chunk_id, "context_lines": 0,
+            })
+        except KnowledgeError as exc:
+            if exc.code in ("not_found", "page_not_found", "permission_denied", "revision_changed"):
+                return None
+            raise
+        if page.get("source_id") == source_id and page.get("slug") == slug and page.get("window", {}).get("text"):
+            return page
+        return None
+
     def open_original(self, update, document_id):
         if not re.fullmatch(r"X5-\d{4}", document_id):
             raise ValueError("Invalid document ID.")

@@ -1,10 +1,12 @@
 import logging
+import re
 from dataclasses import dataclass
 from sqlite3 import Error as RegistryError, connect
 
 from answer_format import AnswerDraft, send_answer, send_timed
 from answer_models import ModelRequestError
 from knowledge_backend import KnowledgeError
+from source_reference import Citation, REFERENCE, excerpt_preview
 
 LOGGER = logging.getLogger(__name__)
 
@@ -240,6 +242,43 @@ class Interface:
         # Buttons in an old message can refer to an earlier choice.
         return role_menu(key) if key else role_picker()
 
+    def open_reference(self, api, username, update, chat_id, date, payload):
+        match = REFERENCE.fullmatch(payload)
+        if not match or len(payload) > 64:
+            return False
+        mode, source_id, slug, chunk_id = match.groups()
+        try:
+            page = self.backend.knowledge.open_chunk(update, source_id, slug, int(chunk_id))
+        except (KnowledgeError, RegistryError):
+            page = None
+        if not page:
+            send_answer(api, chat_id, "Фрагмент недоступен. Возможно, изменились права или редакция документа.",
+                        [], question_date=date)
+            return True
+        title = page.get("title") or slug
+        body = page["window"]["text"]
+        ref = Citation(source_id, slug, int(chunk_id), title)
+        if mode == "snap":
+            send_answer(api, chat_id, title, [ref], question_date=date, username=username,
+                        picture=excerpt_preview(title, body))
+        else:
+            send_answer(api, chat_id, title + "\n\n" + body, [], question_date=date, username=username,
+                        preview_link=ref.url(username, snapshot=True))
+        return True
+
+    def picture_for(self, update, question, sources):
+        if not re.search(r"\b(?:скриншот\w*|снимок\s+(?:документ\w*|фрагмент\w*))", question, re.I):
+            return None
+        for ref in sources:
+            if isinstance(ref, Citation):
+                try:
+                    page = self.backend.knowledge.open_chunk(update, ref.source_id, ref.slug, ref.chunk_id)
+                except (KnowledgeError, RegistryError):
+                    continue
+                if page:
+                    return excerpt_preview(ref.title, page["window"]["text"])
+        return None
+
     def handle(self, api, username, update):
         callback = update.get("callback_query", {})
         message = callback.get("message", {}) if callback else update.get("message", {})
@@ -266,11 +305,14 @@ class Interface:
 
         text = message.get("text", "").strip()
         if text.startswith("/"):
-            command = text.split(maxsplit=1)[0].casefold()
+            command, _, payload = text.partition(" ")
+            command = command.casefold()
             text, _, recipient = command.partition("@")
             if recipient and recipient != username:
                 return
             if text == "/start":
+                if self.backend and self.open_reference(api, username, update, chat_id, message.get("date"), payload.strip()):
+                    return
                 self.roles.pop(chat_id, None)
         elif text and self.backend:
             streaming, show_sources = self.preferences_for(chat_id)
@@ -287,7 +329,9 @@ class Interface:
                 answer, sources = "Не удалось получить ответ. Попробуйте позже.", []
             finally:
                 draft.stop()
-            send_answer(api, chat_id, answer, sources if show_sources else [], question_date=message.get("date"))
+            picture = self.picture_for(update, text, sources)
+            send_answer(api, chat_id, answer, sources if show_sources else [], question_date=message.get("date"),
+                        username=username, picture=picture)
             return
         answer, rows = self.settings_page(chat_id) if text == "/settings" else message_page(text, self.roles.get(chat_id))
         send_timed(api, "sendMessage", {"chat_id": chat_id, "reply_markup": reply_markup(rows)}, message.get("date"),

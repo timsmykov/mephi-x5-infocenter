@@ -6,6 +6,7 @@ from itertools import islice
 from pathlib import Path
 
 from answer_models import AnswerModels, MAX_ANSWER_TOKENS, ModelRequestError
+from source_reference import Citation
 from knowledge_backend import KnowledgeBackend, KnowledgeError, ROLES, ReaderRegistry
 
 FAQ_PREFIX = "x5-mix-faq-"
@@ -65,7 +66,7 @@ class QuestionBackend:
                 chunk = f"{slug}#{row['chunk_id']}"
                 if chunk in titles:
                     continue
-                titles[chunk] = row.get("title") or slug
+                titles[chunk] = Citation(row.get("source_id", self.knowledge.source_id), slug, row["chunk_id"], row.get("title") or slug)
                 yield {"id": chunk, "text": text}
 
     def answer(self, update, question, *, on_preview=None):
@@ -81,7 +82,8 @@ class QuestionBackend:
             LOGGER.warning("FAQ selection unavailable. Continuing with authorized search results.")
             selected = None
         if selected:
-            return selected["answer"], [faq[selected["id"]]]
+            citation = next((ref for ref in titles.values() if ref.slug == selected["id"]), None)
+            return selected["answer"], [citation] if citation else [faq[selected["id"]]]
         if not evidence:
             return NO_EVIDENCE, []
         options = {"on_preview": on_preview} if on_preview is not None else {}

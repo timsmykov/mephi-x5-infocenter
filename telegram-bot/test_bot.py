@@ -10,6 +10,8 @@ from answer_models import AnswerModels, ModelRequestError, grounded_preview, rea
 from interface import Interface, ROLES
 from knowledge_backend import KnowledgeBackend
 from question_backend import QuestionBackend
+from source_reference import Citation
+from answer_format import rich_body, send_answer
 from telegram_api import ApiError
 
 
@@ -123,6 +125,7 @@ class TelegramAnswerTests(unittest.TestCase):
         first = {"slug": "one", "title": "Источник 1", "chunk_id": 1, "chunk_text": "Данные"}
         second = {"slug": "two", "title": "Источник 2", "chunk_id": 2, "chunk_text": "Д" * 1400 + "Дополнение"}
         knowledge.search.side_effect = [[first], [first, second]]
+        knowledge.source_id = "test"
         models = Mock()
         models.choose_faq.return_value = (None, None)
         models.generate.side_effect = [
@@ -131,7 +134,7 @@ class TelegramAnswerTests(unittest.TestCase):
         ]
         update = {"message": {"from": {"id": 42}}}
         backend = QuestionBackend(knowledge, models)
-        self.assertEqual(backend.answer(update, "Вопрос"), ("Ответ", ["Источник 2"]))
+        self.assertEqual(backend.answer(update, "Вопрос"), ("Ответ", [Citation("test", "two", 2, "Источник 2")]))
         self.assertEqual(knowledge.search.call_args_list[1].args, (update, "Кто ведёт учёт?"))
         first_call, next_call = models.generate.call_args_list
         self.assertEqual(first_call.kwargs, {"effort": "high", "budget": 12000, "allow_followup": True})
@@ -141,15 +144,46 @@ class TelegramAnswerTests(unittest.TestCase):
 
     def test_followup_with_no_new_chunks_keeps_initial_answer(self):
         knowledge = Mock()
-        knowledge.search.return_value = [{"slug": "one", "chunk_id": 1, "chunk_text": "Данные"}]
+        knowledge.search.return_value = [{"slug": "one", "source_id": "test", "chunk_id": 1, "chunk_text": "Данные"}]
         models = Mock()
         models.choose_faq.return_value = (None, None)
         models.generate.return_value = (
             {"kind": "no_evidence", "answer": "Источника не хватает", "sources": ["one#1"], "search_query": "Уточнение"}, {}
         )
-        self.assertEqual(QuestionBackend(knowledge, models).answer({}, "Вопрос"), ("Источника не хватает", ["one"]))
+        self.assertEqual(QuestionBackend(knowledge, models).answer({}, "Вопрос"), ("Источника не хватает", [Citation("test", "one", 1, "one")]))
         self.assertEqual(knowledge.search.call_count, 2)
         self.assertEqual(models.generate.call_count, 1)
+
+
+class SourceAndRichTests(unittest.TestCase):
+    def test_typed_markup_and_source_links_are_safe(self):
+        api = Mock()
+        source = Citation("b01-pilot", "x5-0164-whole", 125, "Закрытый <регламент>")
+        body = "Факт [[x5-0164-whole#125]] [[x5-9999-whole#999]]\n| A | B |\n| --- | --- |\n| <нет> | да |\n$$2 + 2 = 4$$"
+        send_answer(api, 42, body, [source], username="x5_sample_bot", picture=b"snapshot")
+        method, fields = api.call.call_args.args
+        html = fields["rich_message"]["html"]
+        self.assertEqual(method, "sendRichMessage")
+        self.assertIn("start=src_b01-pilot_x5-0164-whole_125", html)
+        self.assertIn("<th>A</th>", html)
+        self.assertIn("<td>&lt;нет&gt;</td>", html)
+        self.assertIn("<tg-math-block>2 + 2 = 4</tg-math-block>", html)
+        self.assertIn("tg://photo?id=source", html)
+        self.assertNotIn("9999", html)
+        self.assertIn("<footer>", html)
+        self.assertEqual(api.call.call_args.kwargs["uploads"]["snapshot"][2], b"snapshot")
+
+    def test_opening_shared_link_checks_current_sender_before_returning_text(self):
+        backend = Mock()
+        backend.knowledge.open_chunk.return_value = None
+        api = Mock()
+        event = {"message": {"chat": {"id": 42, "type": "private"}, "from": {"id": 42},
+                             "text": "/start src_b01-pilot_x5-0164-whole_125"}}
+        Interface(backend).handle(api, "x5_sample_bot", event)
+        backend.knowledge.open_chunk.assert_called_once_with(event, "b01-pilot", "x5-0164-whole", 125)
+        self.assertIn("Фрагмент недоступен", api.call.call_args.args[1]["rich_message"]["html"])
+        self.assertNotIn("x5-0164-whole", str(api.call.call_args))
+        backend.answer.assert_not_called()
 
 
 class StreamingTests(unittest.TestCase):
