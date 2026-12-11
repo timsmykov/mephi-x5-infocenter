@@ -105,9 +105,10 @@ def prepare(corpus, output, runtime, batch, source, policy_path):
 def write_record(output, row, suffix, title, role, spans, text):
     slug = row["id"].lower() + "-" + suffix
     groups = GROUPS_BY_MINIMUM_ROLE[role]
+    historical = row["status"] == "неактуальная редакция"
     frontmatter = {
         "title": title,
-        "type": "note",
+        "type": "historical_edition" if historical else "note",
         "readable_by": [f"group:{group}" for group in groups],
         "original_id": row["id"],
         "original_sha256": row["sha256"],

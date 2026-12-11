@@ -176,7 +176,7 @@ def run(endpoint, policy, tokens, keyword_only=False, semantic_only=False):
             assert backend.open(message(21001), "x5-0384-whole") is None
             assert backend.open(message(21002), "x5-0384-whole") is None
             assert backend.open(events["management"], "x5-0340-report")["slug"] == "x5-0340-report"
-            assert backend.open_original(events["management"], "X5-0164")["frontmatter"]["original_edition_status"] == "архив"
+            assert backend.open_original(events["management"], "X5-0164")["frontmatter"]["original_edition_status"] == "неактуальная редакция"
             assert backend.open_original(events["staff"], "X5-0164") is None
             assert backend.open_original(events["management"], "X5-0610")["slug"] == "x5-0610-whole"
             assert backend.open_original(events["staff"], "X5-0610") is None
@@ -208,7 +208,7 @@ def run(endpoint, policy, tokens, keyword_only=False, semantic_only=False):
             "Telegram sender instead of chat ID", "menu does not assign roles",
             "same rights within every tier across stores and functions", "expiry and unknown role",
             "all management originals", "revocation",
-        ] + (["archive labelled"] if batch == "B01" else []))
+        ] + (["historical edition labelled"] if batch == "B01" else []))
         return report
 
 
