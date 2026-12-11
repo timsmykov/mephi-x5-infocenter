@@ -87,7 +87,7 @@ class TelegramAnswerTests(unittest.TestCase):
     def test_followup_search_reuses_sender_and_adds_only_new_chunks(self):
         knowledge = Mock()
         first = {"slug": "one", "title": "Источник 1", "chunk_id": 1, "chunk_text": "Данные"}
-        second = {"slug": "two", "title": "Источник 2", "chunk_id": 2, "chunk_text": "Дополнение"}
+        second = {"slug": "two", "title": "Источник 2", "chunk_id": 2, "chunk_text": "Д" * 1400 + "Дополнение"}
         knowledge.search.side_effect = [[first], [first, second]]
         models = Mock()
         models.choose_faq.return_value = (None, None)
@@ -103,6 +103,7 @@ class TelegramAnswerTests(unittest.TestCase):
         self.assertEqual(first_call.kwargs, {"effort": "high", "budget": 12000, "allow_followup": True})
         self.assertEqual(next_call.kwargs, {"effort": "high", "budget": 12000})
         self.assertEqual([row["id"] for row in next_call.args[1]], ["one#1", "two#2"])
+        self.assertTrue(next_call.args[1][1]["text"].endswith("Дополнение"))
 
     def test_followup_with_no_new_chunks_keeps_initial_answer(self):
         knowledge = Mock()

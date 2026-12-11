@@ -66,7 +66,7 @@ class QuestionBackend:
                 if chunk in titles:
                     continue
                 titles[chunk] = row.get("title") or slug
-                yield {"id": chunk, "text": text[:1200]}
+                yield {"id": chunk, "text": text}
 
     def answer(self, update, question):
         found = self.search_rows(update, question)
