@@ -5,6 +5,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 MODEL = "gpt-6-luna"
+MAX_OUTPUT_TOKENS = 4096
 NO_MATCH = "no_match"
 ROLES = ("buyer", "staff", "management")
 
@@ -80,7 +81,7 @@ class AnswerModels:
                 "Если разрешённых источников недостаточно, верни no_evidence. "
                 "Укажи только ID переданных источников, которыми действительно воспользовался."
             ),
-            "max_output_tokens": 4096,
+            "max_output_tokens": MAX_OUTPUT_TOKENS,
             "text": {"format": {"type": "json_schema", "name": "x5_answer", "strict": True,
                                 "schema": {"type": "object", "additionalProperties": False,
                                            "properties": {
@@ -89,8 +90,11 @@ class AnswerModels:
                                                "sources": {"type": "array", "items": {"type": "string"}},
                                            }, "required": ["kind", "answer", "sources"]}}},
         })
-        if data.get("status") != "completed" or data.get("reasoning", {}).get("effort") != "max":
-            raise ModelRequestError("responses: incomplete or unexpected reasoning effort")
+        if data.get("status") != "completed":
+            reason = (data.get("incomplete_details") or {}).get("reason") or data.get("status")
+            raise ModelRequestError(f"responses: incomplete response ({reason})")
+        if data.get("reasoning", {}).get("effort") != "max":
+            raise ModelRequestError("responses: unexpected reasoning effort")
         output = [part["text"] for item in data["output"] for part in item.get("content", [])
                   if part["type"] == "output_text"]
         if not output:

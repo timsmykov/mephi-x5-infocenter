@@ -138,8 +138,8 @@ class KnowledgeBackend:
     def client_for(self, update):
         return self.clients[self.registry.resolve(update)]
 
-    def search(self, update, question, *, semantic=True):
-        arguments = {"query": question, "source_id": self.source_id, "limit": 10}
+    def search(self, update, question, *, semantic=True, limit=25):
+        arguments = {"query": question, "source_id": self.source_id, "limit": limit}
         if not semantic:
             arguments["match"] = "keyword"
         return self.client_for(update).call("query" if semantic else "search", arguments)
