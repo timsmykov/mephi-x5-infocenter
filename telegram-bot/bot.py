@@ -4,13 +4,14 @@ import time
 from pathlib import Path
 
 from interface import Interface
+from question_backend import from_environment
 from telegram_api import ApiError, Telegram
 
 NAME = "Инфоцентр · X5 × МИФИ"
 DESCRIPTION = (
     "Учебный прототип Инфоцентра X5 × МИФИ. "
-    "Выберите роль покупателя, кассира или директора магазина и пройдите демосценарии. "
-    "Поиск по документам пока не подключён."
+    "Задайте вопрос по учебным документам или откройте примеры. "
+    "Доступ к документам определяется по Telegram ID."
 )
 SHORT_DESCRIPTION = (
     "Прототип X5 × МИФИ. Сценарии покупателя, кассира и директора магазина."
@@ -35,7 +36,7 @@ def identity(api):
 def poll(api):
     info = identity(api)
     username = info["username"].casefold()
-    interface = Interface()
+    interface = Interface(from_environment())
     offset = 0
     ready = False
     while True:

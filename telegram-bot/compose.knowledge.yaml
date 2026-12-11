@@ -1,0 +1,25 @@
+services:
+  bot:
+    environment:
+      OPENAI_API_KEY: ${OPENAI_API_KEY:?OPENAI_API_KEY is required}
+      X5_GBRAIN_URL: ${X5_GBRAIN_URL:?X5_GBRAIN_URL is required}
+      X5_GBRAIN_SOURCE: ${X5_GBRAIN_SOURCE:?X5_GBRAIN_SOURCE is required}
+      X5_GBRAIN_BUYER_TOKEN: ${X5_GBRAIN_BUYER_TOKEN:?Buyer read token is required}
+      X5_GBRAIN_STAFF_TOKEN: ${X5_GBRAIN_STAFF_TOKEN:?Staff read token is required}
+      X5_GBRAIN_MANAGEMENT_TOKEN: ${X5_GBRAIN_MANAGEMENT_TOKEN:?Management read token is required}
+      X5_ROLE_REGISTRY: /run/x5-access/roles.sqlite3
+    volumes:
+      - type: bind
+        source: ${X5_ROLE_DIRECTORY:?X5_ROLE_DIRECTORY is required}
+        target: /run/x5-access
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      - default
+      - knowledge
+
+networks:
+  knowledge:
+    name: ${X5_GBRAIN_NETWORK:?X5_GBRAIN_NETWORK is required}
+    external: true

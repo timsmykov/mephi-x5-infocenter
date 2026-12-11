@@ -1,15 +1,23 @@
+import logging
 from dataclasses import dataclass
+from sqlite3 import Error as RegistryError
 
-DEMO = "Это учебный прототип. Поиск по документам и выполнение операций пока недоступны."
+from answer_format import send_answer
+from answer_models import ModelRequestError
+from knowledge_backend import KnowledgeError
+
+LOGGER = logging.getLogger(__name__)
+
+DEMO = "Это учебный прототип. Выбор сценария меняет меню. Доступ к документам определяется по вашему Telegram ID."
 START = (
     "Инфоцентр X5 × МИФИ\n\n"
     "Выберите, с чьей стороны посмотреть сценарии. "
     "Выбор меняет меню.\n\n"
-    + DEMO
+    + "Можно сразу отправить вопрос обычным сообщением."
 )
 ABOUT = (
     "Инфоцентр — учебный проект X5 × МИФИ. "
-    "Будущий Инфоцентр поможет искать ответы по документам и переходить к первоисточникам.\n\n"
+    "Инфоцентр ищет ответы в доступных вам документах учебной базы.\n\n"
     + DEMO
 )
 
@@ -177,9 +185,10 @@ def message_page(text, key):
 
 
 class Interface:
-    def __init__(self):
+    def __init__(self, backend=None):
         # The selected role is only a display preference for the lifetime of the process.
         self.roles = {}
+        self.backend = backend
 
     def callback_page(self, data, chat_id):
         key = self.roles.get(chat_id)
@@ -223,13 +232,22 @@ class Interface:
             )
             return
 
-        text = message.get("text", "").strip().casefold()
+        text = message.get("text", "").strip()
         if text.startswith("/"):
-            command = text.split(maxsplit=1)[0]
+            command = text.split(maxsplit=1)[0].casefold()
             text, _, recipient = command.partition("@")
             if recipient and recipient != username:
                 return
             if text == "/start":
                 self.roles.pop(chat_id, None)
+        elif text and self.backend:
+            try:
+                answer, sources = self.backend.answer(update, text)
+            except (KnowledgeError, ModelRequestError, RegistryError) as error:
+                LOGGER.warning("Question backend unavailable (%s)", type(error).__name__)
+                api.call("sendMessage", {"chat_id": chat_id, "text": "Не удалось получить ответ. Попробуйте позже."})
+                return
+            send_answer(api, chat_id, answer, sources)
+            return
         answer, rows = message_page(text, self.roles.get(chat_id))
         api.call("sendMessage", {"chat_id": chat_id, "text": answer, "reply_markup": reply_markup(rows)})

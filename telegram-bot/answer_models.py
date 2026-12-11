@@ -6,13 +6,15 @@ from urllib.request import Request, urlopen
 
 MODEL = "gpt-6-luna"
 MAX_OUTPUT_TOKENS = 24_576
-MAX_RICH_ANSWER_CHARS = 5_000
+MAX_ANSWER_TOKENS = 5_000
 NO_MATCH = "no_match"
 ROLES = ("buyer", "staff", "management")
 
 
 class ModelRequestError(RuntimeError):
-    pass
+    def __init__(self, message, *, reason=None):
+        super().__init__(message)
+        self.reason = reason
 
 
 def accessible(records, role):
@@ -44,7 +46,7 @@ class AnswerModels:
         return data, {"model": data["model"], "usage": data["usage"],
                       "seconds": round(perf_counter() - started, 3)}
 
-    def choose_faq(self, question, candidates):
+    def choose_faq(self, question, candidates, *, minimum_probability=0):
         if not candidates:
             return None, None
         by_id = {card["id"]: card for card in candidates}
@@ -68,11 +70,17 @@ class AnswerModels:
         if answer["type"] == "choice" and selected not in {*by_id, NO_MATCH}:
             raise ModelRequestError("decisions: invalid choice")
         stats.update(choice=selected, confidence=answer.get("confidence"))
-        return by_id.get(selected), stats
+        probability = next(
+            (entry["probability"] for entry in answer.get("probabilities", [])
+             if entry["value"] == selected),
+            0,
+        )
+        stats["probability"] = probability
+        return (by_id.get(selected) if probability >= minimum_probability else None), stats
 
-    def generate(self, question, evidence):
+    def generate(self, question, evidence, *, effort="max", budget=MAX_OUTPUT_TOKENS):
         data, stats = self.request("responses", {
-            "model": MODEL, "reasoning": {"effort": "max"}, "store": False,
+            "model": MODEL, "reasoning": {"effort": effort}, "store": False,
             "input": json.dumps({"question": question, "sources": [
                 {"id": row["id"], "text": row["text"]} for row in evidence
             ]}, ensure_ascii=False),
@@ -81,30 +89,31 @@ class AnswerModels:
                 "Если выбор зависит от неизвестного условия, верни clarify и задай один конкретный вопрос. "
                 "Если разрешённых источников недостаточно, верни no_evidence. "
                 "Укажи только ID переданных источников, которыми действительно воспользовался. "
-                f"Сформулируй полный ответ одним сообщением до {MAX_RICH_ANSWER_CHARS} символов, "
-                "без сворачиваемых блоков."
+                f"Сформулируй краткий полный ответ до {MAX_ANSWER_TOKENS} токенов. Используй обычный текст, короткие абзацы и нумерованные шаги."
             ),
-            "max_output_tokens": MAX_OUTPUT_TOKENS,
+            "max_output_tokens": budget,
             "text": {"format": {"type": "json_schema", "name": "x5_answer", "strict": True,
                                 "schema": {"type": "object", "additionalProperties": False,
                                            "properties": {
                                                "kind": {"type": "string", "enum": ["answer", "clarify", "no_evidence"]},
-                                               "answer": {"type": "string", "maxLength": MAX_RICH_ANSWER_CHARS},
+                                               "answer": {"type": "string"},
                                                "sources": {"type": "array", "items": {"type": "string"}},
                                            }, "required": ["kind", "answer", "sources"]}}},
         })
         if data.get("status") != "completed":
             reason = (data.get("incomplete_details") or {}).get("reason") or data.get("status")
-            raise ModelRequestError(f"responses: incomplete response ({reason})")
-        if data.get("reasoning", {}).get("effort") != "max":
+            raise ModelRequestError(f"responses: incomplete response ({reason})", reason=reason)
+        if data.get("reasoning", {}).get("effort") != effort:
             raise ModelRequestError("responses: unexpected reasoning effort")
         output = [part["text"] for item in data["output"] for part in item.get("content", [])
                   if part["type"] == "output_text"]
         if not output:
             raise ModelRequestError("responses: no answer text")
         result = json.loads("".join(output))
-        if len(result["answer"]) > MAX_RICH_ANSWER_CHARS:
-            raise ModelRequestError("responses: answer exceeds the Rich Message text budget")
+        usage = stats["usage"]
+        reasoning_tokens = usage["output_tokens_details"]["reasoning_tokens"]
+        if usage["output_tokens"] - reasoning_tokens > MAX_ANSWER_TOKENS:
+            raise ModelRequestError("responses: answer exceeds the visible token budget")
         if set(result["sources"]) - {row["id"] for row in evidence}:
             raise ModelRequestError("responses: source outside authorized evidence")
         if result["kind"] == "answer" and not result["sources"]:
