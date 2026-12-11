@@ -23,7 +23,7 @@
 | --- | --- |
 | Запустить и проверить Telegram-бота | [Инструкция бота](telegram-bot/README.md) |
 | Проверить уровни доступа и правила выдачи | [Правила доступа](docs/access-rules.md) |
-| Подготовить FAQ | [Редакционная инструкция](docs/faq-rules.md) |
+| Подготовить FAQ | [Редакционная инструкция](docs/faq-rules.md) · [учебный каталог FAQ](docs/faq/) · [приёмка поиска и ответов](docs/answer-acceptance.md) |
 | Понять, как оформляются ответы и замеряется время | [Стандарт ответов](docs/telegram-rich-messages.md) |
 | Проверить параметры поиска и результаты сравнений моделей | [Поиск, Decisions и Luna](docs/decisions-pilot.md) |
 | Сверить редакцию, реквизиты или разметку доступа | [Стандарт именования](docs/document-naming.md), [план ревью](docs/corpus-access/review.md), [B01](docs/corpus-access/B01.md), [B02–B36](docs/corpus-access/README.md) |
