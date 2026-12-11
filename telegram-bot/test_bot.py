@@ -156,15 +156,17 @@ class TelegramAnswerTests(unittest.TestCase):
 
 
 class SourceAndRichTests(unittest.TestCase):
-    def test_typed_markup_and_source_links_are_safe(self):
+    def test_sources_are_plain_numbered_citations(self):
         api = Mock()
         source = Citation("b01-pilot", "x5-0164-whole", 125, "Закрытый <регламент>")
         body = "Факт [[x5-0164-whole#125]] [[x5-9999-whole#999]]\n| A | B |\n| --- | --- |\n| <нет> | да |\n$$2 + 2 = 4$$"
-        send_answer(api, 42, body, [source], username="x5_sample_bot", picture=b"snapshot")
+        send_answer(api, 42, body, [source], picture=b"snapshot")
         method, fields = api.call.call_args.args
         html = fields["rich_message"]["html"]
         self.assertEqual(method, "sendRichMessage")
-        self.assertIn("start=src_b01-pilot_x5-0164-whole_125", html)
+        self.assertIn("Факт [1]", html)
+        self.assertIn("[1] Закрытый &lt;регламент&gt;", html)
+        self.assertNotIn("<a ", html)
         self.assertIn("<th>A</th>", html)
         self.assertIn("<td>&lt;нет&gt;</td>", html)
         self.assertIn("<tg-math-block>2 + 2 = 4</tg-math-block>", html)

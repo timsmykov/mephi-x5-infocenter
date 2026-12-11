@@ -163,31 +163,17 @@ def send_timed(api, method, fields, question_date, render, *, uploads=None):
     return sent
 
 
-def send_answer(api, chat_id, text, sources, *, question_date=None, username=None, picture=None, preview_link=None):
+def send_answer(api, chat_id, text, sources, *, question_date=None, picture=None):
     references = {}
     labels = []
-    footer_links = []
     for index, source in enumerate(sources, 1):
         if isinstance(source, Citation):
-            label = f"[{index}] {source.title}"
-            url = source.url(username)
-            if url:
-                references[source.chunk_key] = f'<a href="{escape(url)}">[{index}]</a>'
-                footer_links.append(f'<a href="{escape(url)}">{escape(label)}</a>')
-                labels.append(f"{label} {url}")
-            else:
-                references[source.chunk_key] = f"[{index}]"
-                footer_links.append(escape(label))
-                labels.append(label)
+            references[source.chunk_key] = f"[{index}]"
+            labels.append(f"[{index}] {source.title}")
         else:
             labels.append(source)
-            footer_links.append(escape(source))
-    if preview_link:
-        footer_links.append(f'<a href="{escape(preview_link)}">Снимок фрагмента</a>')
-        labels.append(f"Снимок фрагмента {preview_link}")
-
     footer = "Источники · " + " · ".join(labels) if labels else ""
-    footer_html = "Источники · " + " · ".join(footer_links) if footer_links else ""
+    footer_html = escape(footer)
     footer_units = len(footer.encode("utf-16-le")) // 2
     body = list(parts(text, RICH_PART_CHARS)) or [""]
     timing_units = 40 if question_date else 0

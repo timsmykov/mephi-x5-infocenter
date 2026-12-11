@@ -242,7 +242,7 @@ class Interface:
         # Buttons in an old message can refer to an earlier choice.
         return role_menu(key) if key else role_picker()
 
-    def open_reference(self, api, username, update, chat_id, date, payload):
+    def open_reference(self, api, update, chat_id, date, payload):
         match = REFERENCE.fullmatch(payload)
         if not match or len(payload) > 64:
             return False
@@ -259,11 +259,9 @@ class Interface:
         body = page["window"]["text"]
         ref = Citation(source_id, slug, int(chunk_id), title)
         if mode == "snap":
-            send_answer(api, chat_id, title, [ref], question_date=date, username=username,
-                        picture=excerpt_preview(title, body))
+            send_answer(api, chat_id, title, [ref], question_date=date, picture=excerpt_preview(title, body))
         else:
-            send_answer(api, chat_id, title + "\n\n" + body, [], question_date=date, username=username,
-                        preview_link=ref.url(username, snapshot=True))
+            send_answer(api, chat_id, title + "\n\n" + body, [], question_date=date)
         return True
 
     def picture_for(self, update, question, sources):
@@ -311,7 +309,7 @@ class Interface:
             if recipient and recipient != username:
                 return
             if text == "/start":
-                if self.backend and self.open_reference(api, username, update, chat_id, message.get("date"), payload.strip()):
+                if self.backend and self.open_reference(api, update, chat_id, message.get("date"), payload.strip()):
                     return
                 self.roles.pop(chat_id, None)
         elif text and self.backend:
@@ -331,7 +329,7 @@ class Interface:
                 draft.stop()
             picture = self.picture_for(update, text, sources)
             send_answer(api, chat_id, answer, sources if show_sources else [], question_date=message.get("date"),
-                        username=username, picture=picture)
+                        picture=picture)
             return
         answer, rows = self.settings_page(chat_id) if text == "/settings" else message_page(text, self.roles.get(chat_id))
         send_timed(api, "sendMessage", {"chat_id": chat_id, "reply_markup": reply_markup(rows)}, message.get("date"),
