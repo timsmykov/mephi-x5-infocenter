@@ -57,7 +57,7 @@ Telegram вызывает Luna с `reasoning.effort=high` и общим пред
 
 ## Повтор запуска
 
-Сценарии и учебные карточки лежат в `scripts/decisions-pilot-cases.json`. Для своего набора передайте `--cases`. Результат содержит выбранный FAQ, ответы обоих маршрутов, длительность и использование токенов. Прогон обращается к OpenAI API.
+Сценарии и учебные карточки лежат в `scripts/fixtures/decisions-pilot-cases.json`. Для своего набора передайте `--cases`. Результат содержит выбранный FAQ, ответы обоих маршрутов, длительность и использование токенов. Прогон обращается к OpenAI API.
 
 ```bash
 python3 scripts/eval-decisions.py --report /tmp/x5-decisions-report.json

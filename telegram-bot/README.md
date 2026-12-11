@@ -54,7 +54,7 @@ docker compose --env-file /path/to/knowledge.env -f compose.yaml -f compose.know
 
 ## Меню и профиль
 
-Темы, примеры и подсказки редактируются в `ROLES` в `interface.py`. Имя, описание и список команд заданы в `bot.py`. После обновления примонтированных файлов перезапустите контейнер. Если изменились Dockerfile или Compose, повторите `up -d --build`:
+Темы, примеры и подсказки редактируются в `ROLES` в `menus.py`. Модуль `interface.py` обрабатывает сообщения, настройки и действия с меню. Имя, описание и список команд заданы в `bot.py`. После обновления примонтированных файлов перезапустите контейнер. Если изменились Dockerfile или Compose, повторите `up -d --build`:
 
 ```bash
 docker compose --env-file ../.env restart bot

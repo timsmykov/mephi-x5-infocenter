@@ -7,6 +7,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+ACCESS_DOCS = ROOT / "docs" / "corpus-access"
 ROLE_GROUPS = {"buyer": "public", "staff": "staff", "management": "management-all"}
 GROUPS_BY_MINIMUM_ROLE = {
     "buyer": ["public", "staff", "management-all"],
@@ -23,7 +24,7 @@ def read_csv(path):
 def prepare(corpus, output, runtime, batch, source, policy_path):
     policy = json.loads(policy_path.read_text())
     manifest = {row["id"][3:]: row for row in read_csv(ROOT / "docs/corpus-document-names.csv")}
-    batch_ids = {row["document_id"][3:] for row in read_csv(ROOT / "docs/corpus-access-batches.csv")
+    batch_ids = {row["document_id"][3:] for row in read_csv(ACCESS_DOCS / "batches.csv")
            if row["batch_id"] == batch}
     split = policy.get("split", {})
     excerpts = policy.get("excerpts", {})
@@ -123,13 +124,22 @@ def write_record(output, row, suffix, title, role, spans, text):
     }
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("corpus", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("runtime", type=Path)
     parser.add_argument("--batch", default="B01")
-    parser.add_argument("--source", default="b01-pilot")
-    parser.add_argument("--policy", type=Path, default=ROOT / "docs/corpus-access-b01-policy.json")
-    args = parser.parse_args()
-    prepare(args.corpus, args.output, args.runtime, args.batch, args.source, args.policy)
+    parser.add_argument("--source", help="Target GBrain source. Defaults to b01-pilot for B01 and corpus-pilot otherwise.")
+    parser.add_argument("--policy", type=Path, help="Override the tracked policy for the selected batch.")
+    args = parser.parse_args(argv)
+    batch = args.batch.upper()
+    if batch not in {f"B{number:02d}" for number in range(1, 37)}:
+        parser.error("--batch must be B01 through B36")
+    source = args.source if args.source is not None else ("b01-pilot" if batch == "B01" else "corpus-pilot")
+    policy = args.policy if args.policy is not None else ACCESS_DOCS / f"{batch}-policy.json"
+    prepare(args.corpus, args.output, args.runtime, batch, source, policy)
+
+
+if __name__ == "__main__":
+    main()
