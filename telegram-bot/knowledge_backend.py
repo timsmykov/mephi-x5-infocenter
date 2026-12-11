@@ -128,31 +128,44 @@ class GBrainClient:
 
 
 class KnowledgeBackend:
-    def __init__(self, registry, endpoint, source_id, tokens):
-        if set(tokens) != set(ROLES) or not all(tokens.values()) or len(set(tokens.values())) != len(ROLES):
-            raise ValueError("Configure one distinct read token per role.")
+    def __init__(self, registry, endpoint, source_id, tokens, *, extra_sources=None):
         self.registry = registry
         self.source_id = source_id
-        self.clients = {role: GBrainClient(endpoint, token) for role, token in tokens.items()}
+        self.clients_by_source = {}
+        for source, keys in {source_id: tokens, **(extra_sources or {})}.items():
+            if set(keys) != set(ROLES) or not all(keys.values()) or len(set(keys.values())) != len(ROLES):
+                raise ValueError("Configure one distinct read token per role and source.")
+            self.clients_by_source[source] = {role: GBrainClient(endpoint, key) for role, key in keys.items()}
 
     def client_for(self, update):
-        return self.clients[self.registry.resolve(update)]
+        return self.clients_by_source[self.source_id][self.registry.resolve(update)]
 
     def search(self, update, question, *, semantic=True, limit=25):
-        arguments = {"query": question, "source_id": self.source_id, "limit": limit}
-        if not semantic:
-            arguments["match"] = "keyword"
-        return self.client_for(update).call("query" if semantic else "search", arguments)
+        role = self.registry.resolve(update)
+
+        def lookup(source, clients):
+            arguments = {"query": question, "source_id": source, "limit": limit}
+            if not semantic:
+                arguments["match"] = "keyword"
+            return clients[role].call("query" if semantic else "search", arguments)
+
+        if len(self.clients_by_source) == 1:
+            return lookup(self.source_id, self.clients_by_source[self.source_id])
+        rows = []
+        for source, clients in self.clients_by_source.items():
+            found = lookup(source, clients)
+            rows.extend(found["results"] if isinstance(found, dict) else found)
+        return sorted(rows, key=lambda row: row.get("score") or 0, reverse=True)[:limit]
 
     def open(self, update, slug):
-        try:
-            return self.client_for(update).call("get_page", {
-                "slug": slug, "source_id": self.source_id,
-            })
-        except KnowledgeError as exc:
-            if exc.code in ("not_found", "page_not_found"):
-                return None
-            raise
+        role = self.registry.resolve(update)
+        for source, clients in self.clients_by_source.items():
+            try:
+                return clients[role].call("get_page", {"slug": slug, "source_id": source})
+            except KnowledgeError as exc:
+                if exc.code not in ("not_found", "page_not_found"):
+                    raise
+        return None
 
     def open_original(self, update, document_id):
         if not re.fullmatch(r"X5-\d{4}", document_id):

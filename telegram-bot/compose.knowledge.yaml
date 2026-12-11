@@ -7,6 +7,10 @@ services:
       X5_GBRAIN_BUYER_TOKEN: ${X5_GBRAIN_BUYER_TOKEN:?Buyer read token is required}
       X5_GBRAIN_STAFF_TOKEN: ${X5_GBRAIN_STAFF_TOKEN:?Staff read token is required}
       X5_GBRAIN_MANAGEMENT_TOKEN: ${X5_GBRAIN_MANAGEMENT_TOKEN:?Management read token is required}
+      X5_GBRAIN_B01_SOURCE: ${X5_GBRAIN_B01_SOURCE:-}
+      X5_GBRAIN_B01_BUYER_TOKEN: ${X5_GBRAIN_B01_BUYER_TOKEN:-}
+      X5_GBRAIN_B01_STAFF_TOKEN: ${X5_GBRAIN_B01_STAFF_TOKEN:-}
+      X5_GBRAIN_B01_MANAGEMENT_TOKEN: ${X5_GBRAIN_B01_MANAGEMENT_TOKEN:-}
       X5_ROLE_REGISTRY: /run/x5-access/roles.sqlite3
     volumes:
       - type: bind

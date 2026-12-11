@@ -78,7 +78,22 @@ class AnswerModels:
         stats["probability"] = probability
         return (by_id.get(selected) if probability >= minimum_probability else None), stats
 
-    def generate(self, question, evidence, *, effort="max", budget=MAX_OUTPUT_TOKENS):
+    def generate(self, question, evidence, *, effort="max", budget=MAX_OUTPUT_TOKENS, allow_followup=False):
+        properties = {
+            "kind": {"type": "string", "enum": ["answer", "clarify", "no_evidence"]},
+            "answer": {"type": "string"},
+            "sources": {"type": "array", "items": {"type": "string"}},
+        }
+        followup_instructions = ""
+        if allow_followup:
+            properties["search_query"] = {"type": "string", "maxLength": 300}
+            followup_instructions = (
+                " Если в источниках отсутствует конкретный факт, нужный для ответа, верни no_evidence. "
+                "В search_query дай один короткий запрос о недостающем факте. Сохрани контекст: процесс, площадку, "
+                "редакцию или точные термины из вопроса. Не повторяй исходный вопрос целиком и не додумывай условия. "
+                "Если дополнительный поиск не поможет, если данных достаточно или требуется уточнение от человека, "
+                "верни пустой search_query."
+            )
         data, stats = self.request("responses", {
             "model": MODEL, "reasoning": {"effort": effort}, "store": False,
             "input": json.dumps({"question": question, "sources": [
@@ -89,16 +104,14 @@ class AnswerModels:
                 "Если выбор зависит от неизвестного условия, верни clarify и задай один конкретный вопрос. "
                 "Если разрешённых источников недостаточно, верни no_evidence. "
                 "Укажи только ID переданных источников, которыми действительно воспользовался. "
-                f"Сформулируй краткий полный ответ до {MAX_ANSWER_TOKENS} токенов. Используй обычный текст, короткие абзацы и нумерованные шаги."
+                f"Сформулируй краткий полный ответ до {MAX_ANSWER_TOKENS} токенов. "
+                "Используй обычный текст, короткие абзацы и нумерованные шаги."
+                + followup_instructions
             ),
             "max_output_tokens": budget,
             "text": {"format": {"type": "json_schema", "name": "x5_answer", "strict": True,
                                 "schema": {"type": "object", "additionalProperties": False,
-                                           "properties": {
-                                               "kind": {"type": "string", "enum": ["answer", "clarify", "no_evidence"]},
-                                               "answer": {"type": "string"},
-                                               "sources": {"type": "array", "items": {"type": "string"}},
-                                           }, "required": ["kind", "answer", "sources"]}}},
+                                           "properties": properties, "required": list(properties)}}},
         })
         if data.get("status") != "completed":
             reason = (data.get("incomplete_details") or {}).get("reason") or data.get("status")

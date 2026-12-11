@@ -5,6 +5,7 @@ from unittest.mock import Mock, patch
 from answer_models import AnswerModels, ModelRequestError
 
 from interface import Interface, ROLES
+from knowledge_backend import KnowledgeBackend
 from question_backend import QuestionBackend
 from telegram_api import ApiError
 
@@ -83,17 +84,56 @@ class TelegramAnswerTests(unittest.TestCase):
         })
         self.assertEqual(api.call.call_args.args, ("sendMessage", {"chat_id": 42, "text": "Ответ"}))
 
-    def test_timing_out_at_the_initial_budget_retries_with_high_effort(self):
+    def test_followup_search_reuses_sender_and_adds_only_new_chunks(self):
         knowledge = Mock()
-        knowledge.search.return_value = [{"slug": "one", "title": "Источник", "chunk_id": 1, "chunk_text": "Данные"}]
+        first = {"slug": "one", "title": "Источник 1", "chunk_id": 1, "chunk_text": "Данные"}
+        second = {"slug": "two", "title": "Источник 2", "chunk_id": 2, "chunk_text": "Дополнение"}
+        knowledge.search.side_effect = [[first], [first, second]]
         models = Mock()
         models.choose_faq.return_value = (None, None)
         models.generate.side_effect = [
-            ModelRequestError("responses: incomplete response", reason="max_output_tokens"),
-            ({"answer": "Ответ", "sources": ["one#1"]}, {}),
+            ({"kind": "no_evidence", "answer": "Не найдено", "sources": [], "search_query": "Кто ведёт учёт?"}, {}),
+            ({"kind": "answer", "answer": "Ответ", "sources": ["two#2"]}, {}),
         ]
-        self.assertEqual(QuestionBackend(knowledge, models).answer({}, "Вопрос"), ("Ответ", ["Источник"]))
-        self.assertEqual(models.generate.call_args.kwargs, {"effort": "high", "budget": 12000})
+        update = {"message": {"from": {"id": 42}}}
+        backend = QuestionBackend(knowledge, models)
+        self.assertEqual(backend.answer(update, "Вопрос"), ("Ответ", ["Источник 2"]))
+        self.assertEqual(knowledge.search.call_args_list[1].args, (update, "Кто ведёт учёт?"))
+        first_call, next_call = models.generate.call_args_list
+        self.assertEqual(first_call.kwargs, {"effort": "high", "budget": 12000, "allow_followup": True})
+        self.assertEqual(next_call.kwargs, {"effort": "high", "budget": 12000})
+        self.assertEqual([row["id"] for row in next_call.args[1]], ["one#1", "two#2"])
+
+    def test_followup_with_no_new_chunks_keeps_initial_answer(self):
+        knowledge = Mock()
+        knowledge.search.return_value = [{"slug": "one", "chunk_id": 1, "chunk_text": "Данные"}]
+        models = Mock()
+        models.choose_faq.return_value = (None, None)
+        models.generate.return_value = (
+            {"kind": "no_evidence", "answer": "Источника не хватает", "sources": ["one#1"], "search_query": "Уточнение"}, {}
+        )
+        self.assertEqual(QuestionBackend(knowledge, models).answer({}, "Вопрос"), ("Источника не хватает", ["one"]))
+        self.assertEqual(knowledge.search.call_count, 2)
+        self.assertEqual(models.generate.call_count, 1)
+
+
+class CombinedSearchTests(unittest.TestCase):
+    def test_two_sources_use_sender_role_and_share_one_limit(self):
+        registry = Mock()
+        registry.resolve.return_value = "management"
+        keys = {"buyer": "buyer", "staff": "staff", "management": "manager"}
+        client = Mock()
+        client.call.side_effect = [
+            {"results": [{"slug": "one", "score": 0.9}, {"slug": "three", "score": 0.1}]},
+            [{"slug": "two", "score": 0.8}],
+        ]
+        with patch("knowledge_backend.GBrainClient", side_effect=lambda url, key: client if key.endswith("manager") else Mock()):
+            backend = KnowledgeBackend(registry, "http://example.test", "main", keys, extra_sources={
+                "b01": {role: "b01-" + key for role, key in keys.items()},
+            })
+        found = backend.search({}, "Вопрос", limit=2)
+        self.assertEqual([row["slug"] for row in found], ["one", "two"])
+        self.assertEqual([call.args[1]["source_id"] for call in client.call.call_args_list], ["main", "b01"])
 
 
 if __name__ == "__main__":
