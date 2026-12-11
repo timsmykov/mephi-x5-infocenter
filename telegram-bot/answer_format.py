@@ -27,58 +27,116 @@ def parts(text, maximum):
         text = text[end:].lstrip()
 
 
-CITATION_MARKER = re.compile(r"\[\[([a-z0-9-]+#[0-9]+)\]\]")
+CITATION_MARKER = re.compile(r"\[\[[a-z0-9-]+#[0-9]+\]\]")
+NUMBERED_CITATION = re.compile(r"(?<![\w\[])\[\d+(?:,\s*\d+)*\](?!\w|\])(?:\(https?://[^\s)]+\))?")
+LIST_ITEM = re.compile(r"^[ \t]*(?:([1-9][0-9]{0,2})[.)]|[-+*])[ \t]+(\S.*)$")
+HEADING = re.compile(r"^#{1,6}\s+(.+)$")
+INLINE = re.compile(
+    r"(?P<code>`[^`\n]+`)|(?P<bold>\*\*[^*\n]+\*\*|__[^_\n]+__)"
+    r"|(?P<italic>(?<![\w*])\*[^*\s](?:[^*\n]*?[^*\s])?\*(?![\w*]))|(?:\*\*|__)"
+)
+TAGS = {"code": "code", "bold": "b", "italic": "i"}
 
 
-def rich_body(text, citations=None):
-    citations = citations or {}
+def without_citations(text):
+    text = CITATION_MARKER.sub("", text)
+    return NUMBERED_CITATION.sub("", text)
 
-    def inline(value):
-        return CITATION_MARKER.sub(lambda match: citations.get(match[1], ""), escape(value))
+
+def inline(value, *, rich):
+    output = []
+    position = 0
+    literal = escape if rich else str
+    for match in INLINE.finditer(value):
+        output.append(literal(value[position:match.start()]))
+        if match.lastgroup:
+            delimiter = 2 if match.lastgroup == "bold" else 1
+            content = literal(match[0][delimiter:-delimiter])
+            tag = TAGS[match.lastgroup]
+            output.append(f"<{tag}>{content}</{tag}>" if rich else content)
+        position = match.end()
+    output.append(literal(value[position:]))
+    return "".join(output)
+
+
+def render_body(text, *, rich):
+    def formatted(value):
+        return inline(value, rich=rich)
 
     blocks = []
-    items = []
-
-    def end_list():
-        if items:
-            blocks.append("<ol>" + "".join(f"<li>{inline(item)}</li>" for item in items) + "</ol>")
-            items.clear()
-
-    lines = text.splitlines()
+    lines = without_citations(text).splitlines()
     index = 0
     while index < len(lines):
         line = lines[index]
         stripped = line.strip()
-        item = re.fullmatch(r"([1-9][0-9]{0,2})\.\s+(.+)", line)
-        if item and int(item[1]) == len(items) + 1:
-            items.append(item[2])
-        else:
-            end_list()
-            if stripped.startswith("|"):
-                end = index
-                while end < len(lines) and lines[end].strip().startswith("|"):
-                    end += 1
-                rows = [[cell.strip() for cell in row.strip().strip("|").split("|")] for row in lines[index:end]]
-                columns = len(rows[0])
-                if (3 <= len(rows) <= 10 and 2 <= columns <= 4 and
+        index += 1
+        if not stripped:
+            continue
+        item = LIST_ITEM.fullmatch(line)
+        if item:
+            numbered = item[1] is not None
+            first = int(item[1]) if numbered else 1
+            items = [item[2].strip()]
+            while index < len(lines):
+                next_line = lines[index]
+                next_item = LIST_ITEM.fullmatch(next_line)
+                if next_item:
+                    if (next_item[1] is not None) != numbered:
+                        break
+                    items.append(next_item[2].strip())
+                elif next_line.startswith(("  ", "\t")) and next_line.strip():
+                    items[-1] += " " + next_line.strip()
+                elif next_line.strip():
+                    break
+                index += 1
+            if rich:
+                tag = "ol" if numbered else "ul"
+                start = f' start="{first}"' if first != 1 else ""
+                body = "".join(f"<li><p>{formatted(item)}</p></li>" for item in items)
+                blocks.append(f"<{tag}{start}>{body}</{tag}>")
+            else:
+                blocks.extend(
+                    f"{f'{number}.' if numbered else '•'} {formatted(item)}"
+                    for number, item in enumerate(items, first)
+                )
+            continue
+        if stripped.startswith("|"):
+            table_lines = [stripped]
+            while index < len(lines) and lines[index].strip().startswith("|"):
+                table_lines.append(lines[index].strip())
+                index += 1
+            rows = [[cell.strip() for cell in row.strip("|").split("|")] for row in table_lines]
+            columns = len(rows[0])
+            if (rich and 3 <= len(rows) <= 10 and 2 <= columns <= 4 and
                     all(len(row) == columns for row in rows) and
                     all(re.fullmatch(r":?-{3,}:?", cell) for cell in rows[1])):
-                    head = "".join(f"<th>{inline(cell)}</th>" for cell in rows[0])
-                    body = "".join("<tr>" + "".join(f"<td>{inline(cell)}</td>" for cell in row) + "</tr>" for row in rows[2:])
-                    blocks.append(f"<table bordered compact><tr>{head}</tr>{body}</table>")
-                    index = end
-                    continue
-                blocks.extend(f"<p>{inline(row.strip())}</p>" for row in lines[index:end])
-                index = end
-                continue
-            expression = re.fullmatch(r"\$\$(.{1,350})\$\$", stripped)
-            if expression:
-                blocks.append(f"<tg-math-block>{escape(expression[1].strip())}</tg-math-block>")
-            elif stripped:
-                blocks.append(f"<p>{inline(stripped)}</p>")
-        index += 1
-    end_list()
-    return "".join(blocks)
+                head = "".join(f"<th>{formatted(cell)}</th>" for cell in rows[0])
+                body = "".join(
+                    "<tr>" + "".join(f"<td>{formatted(cell)}</td>" for cell in row) + "</tr>" for row in rows[2:]
+                )
+                blocks.append(f"<table bordered compact><tr>{head}</tr>{body}</table>")
+            elif rich:
+                blocks.extend(f"<p>{formatted(row)}</p>" for row in table_lines)
+            else:
+                blocks.append("\n".join(formatted(row) for row in table_lines))
+            continue
+        heading = HEADING.fullmatch(stripped)
+        expression = re.fullmatch(r"\$\$(.{1,350})\$\$", stripped)
+        if heading:
+            content = formatted(heading[1])
+            blocks.append(f"<h4>{content}</h4>" if rich else content)
+        elif expression:
+            content = expression[1].strip()
+            blocks.append(f"<tg-math-block>{escape(content)}</tg-math-block>" if rich else content)
+        else:
+            content = formatted(stripped)
+            if content:
+                blocks.append(f"<p>{content}</p>" if rich else content)
+    return ("" if rich else "\n\n").join(blocks)
+
+
+def rich_body(text):
+    return render_body(text, rich=True)
 
 
 class AnswerDraft:
@@ -138,7 +196,7 @@ class AnswerDraft:
         if not text.strip() or monotonic() - self.last_sent < 0.6:
             return
         text = re.sub(r"\[\[[^]]*$", "", text)
-        preview = next(parts(text, RICH_PART_CHARS), "")
+        preview = next(parts(without_citations(text), RICH_PART_CHARS), "")
         self.send(rich_body(preview))
 
 
@@ -164,18 +222,11 @@ def send_timed(api, method, fields, question_date, render, *, uploads=None):
 
 
 def send_answer(api, chat_id, text, sources, *, question_date=None, picture=None):
-    references = {}
-    labels = []
-    for index, source in enumerate(sources, 1):
-        if isinstance(source, Citation):
-            references[source.chunk_key] = f"[{index}]"
-            labels.append(f"[{index}] {source.title}")
-        else:
-            labels.append(source)
+    labels = dict.fromkeys(source.title if isinstance(source, Citation) else source for source in sources)
     footer = "Источники · " + " · ".join(labels) if labels else ""
     footer_html = escape(footer)
     footer_units = len(footer.encode("utf-16-le")) // 2
-    body = list(parts(text, RICH_PART_CHARS)) or [""]
+    body = list(parts(without_citations(text), RICH_PART_CHARS)) or [""]
     timing_units = 40 if question_date else 0
     if footer_units + timing_units + len(body[-1].encode("utf-16-le")) // 2 > RICH_PART_CHARS:
         body.append("")
@@ -184,7 +235,7 @@ def send_answer(api, chat_id, text, sources, *, question_date=None, picture=None
         last = index == len(body) - 1
         foot = footer if last else ""
         sent_at = question_date if last else None
-        rich = rich_body(part, references)
+        rich = rich_body(part)
         media = last and picture
         uploads = {"snapshot": ("fragment.png", "image/png", picture)} if media else None
 
@@ -212,7 +263,7 @@ def send_answer(api, chat_id, text, sources, *, question_date=None, picture=None
                 except ApiError as photo_error:
                     if photo_error.code not in (400, 403, 404):
                         raise
-            cleaned = CITATION_MARKER.sub("", part)
+            cleaned = render_body(part, rich=False)
             plain = "\n\n".join(filter(None, (cleaned, foot)))
             fallback_parts = list(parts(plain, TEXT_PART_UNITS - timing_units))
             for block in fallback_parts[:-1]:

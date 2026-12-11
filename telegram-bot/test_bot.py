@@ -156,16 +156,17 @@ class TelegramAnswerTests(unittest.TestCase):
 
 
 class SourceAndRichTests(unittest.TestCase):
-    def test_sources_are_plain_numbered_citations(self):
+    def test_sources_appear_only_in_footer(self):
         api = Mock()
         source = Citation("b01-pilot", "x5-0164-whole", 125, "Закрытый <регламент>")
         body = "Факт [[x5-0164-whole#125]] [[x5-9999-whole#999]]\n| A | B |\n| --- | --- |\n| <нет> | да |\n$$2 + 2 = 4$$"
-        send_answer(api, 42, body, [source], picture=b"snapshot")
+        send_answer(api, 42, body, [source, source], picture=b"snapshot")
         method, fields = api.call.call_args.args
         html = fields["rich_message"]["html"]
         self.assertEqual(method, "sendRichMessage")
-        self.assertIn("Факт [1]", html)
-        self.assertIn("[1] Закрытый &lt;регламент&gt;", html)
+        self.assertIn("<p>Факт</p>", html)
+        self.assertIn("<footer>Источники · Закрытый &lt;регламент&gt;</footer>", html)
+        self.assertNotIn("[1]", html)
         self.assertNotIn("<a ", html)
         self.assertIn("<th>A</th>", html)
         self.assertIn("<td>&lt;нет&gt;</td>", html)
@@ -174,6 +175,25 @@ class SourceAndRichTests(unittest.TestCase):
         self.assertNotIn("9999", html)
         self.assertIn("<footer>", html)
         self.assertEqual(api.call.call_args.kwargs["uploads"]["snapshot"][2], b"snapshot")
+
+    def test_numbered_steps_remain_one_native_list_across_blank_lines(self):
+        html = rich_body("## Инструкция\n\n1. **Перед сменой:** Сверьте & проверьте. [1]\n"
+                         "   Продолжение.\n\n 2) **При оплате:** Выдайте чек.\n"
+                         "3. **После смены:** Сдайте выручку. [2](https://example.test/)\n\nИсключения.")
+        self.assertEqual(html, "<h4>Инструкция</h4><ol>"
+                              "<li><p><b>Перед сменой:</b> Сверьте &amp; проверьте. Продолжение.</p></li>"
+                              "<li><p><b>При оплате:</b> Выдайте чек.</p></li>"
+                              "<li><p><b>После смены:</b> Сдайте выручку.</p></li></ol><p>Исключения.</p>")
+
+    def test_plain_fallback_spaces_steps_and_removes_markers(self):
+        api = Mock()
+        api.call.side_effect = [ApiError("sendRichMessage", 400), None]
+        send_answer(api, 42, "2. **Откройте кассу** [[item#1]]\n3. **Проверьте чек** [2]",
+                    [Citation("test", "item", 1, "Инструкция")])
+        self.assertIn('<ol start="2">', api.call.call_args_list[0].args[1]["rich_message"]["html"])
+        self.assertEqual(api.call.call_args.args,
+                         ("sendMessage", {"chat_id": 42, "text": "2. Откройте кассу\n\n"
+                                                                  "3. Проверьте чек\n\nИсточники · Инструкция"}))
 
     def test_opening_shared_link_checks_current_sender_before_returning_text(self):
         backend = Mock()
