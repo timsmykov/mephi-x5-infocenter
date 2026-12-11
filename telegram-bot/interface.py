@@ -4,6 +4,7 @@ from sqlite3 import Error as RegistryError, connect
 
 from answer_format import AnswerDraft, send_answer, send_timed
 from answer_models import ModelRequestError
+from dialog import DialogContext, DialogStore
 from knowledge_backend import KnowledgeError
 from menus import (HOME_ACTIONS, ROLES, START, help_page, message_page, reply_markup, role_menu,
                    role_picker, topic_page)
@@ -16,6 +17,7 @@ class Interface:
         self.roles = {}
         self.backend = backend
         self.preferences = connect(preferences_path)
+        self.dialog = DialogStore(self.preferences)
         with self.preferences:
             self.preferences.execute("""
                 CREATE TABLE IF NOT EXISTS preferences (
@@ -110,6 +112,60 @@ class Interface:
                     return excerpt_preview(ref.title, page["window"]["text"])
         return None
 
+    def answer_question(self, api, update, message, text):
+        chat_id = message["chat"]["id"]
+        sender_id = message.get("from", {}).get("id")
+        message_id = message.get("message_id")
+        key = (chat_id, sender_id)
+        can_record = type(sender_id) is int and type(message_id) is int
+        if can_record and self.dialog.already_answered(key, message_id):
+            return
+
+        reply_id = message.get("reply_to_message", {}).get("message_id")
+        context = self.dialog.context(key, reply_id) if can_record else None
+        streaming, show_sources = self.preferences_for(chat_id)
+        draft = AnswerDraft(api, chat_id, message_id or update.get("update_id") or 1)
+        options = {}
+        if streaming:
+            draft.thinking()
+            if draft.available:
+                options["on_preview"] = draft.preview
+        try:
+            role = self.backend.knowledge.registry.resolve(update) if can_record else None
+            if context and context.role == role:
+                options["context"] = context
+            else:
+                context = None
+            result = self.backend.answer(update, text, **options)
+        except (KnowledgeError, ModelRequestError, RegistryError) as error:
+            LOGGER.warning("Question backend unavailable (%s)", type(error).__name__)
+            result = None
+        finally:
+            draft.stop()
+
+        date = message.get("date")
+        if result is None:
+            send_answer(api, chat_id, "Не удалось получить ответ. Попробуйте позже.", [], question_date=date)
+            return
+        answer = result.text
+        if result.choices:
+            choices = "\n".join(f"{number}. {choice}" for number, choice in enumerate(result.choices, 1))
+            answer += f"\n\n{choices}\n\nОтветьте номером или напишите свой вариант."
+        picture = self.picture_for(update, text, result.sources)
+        sent = send_answer(api, chat_id, answer, result.sources if show_sources else [],
+                           question_date=date, picture=picture)
+        if can_record and sent:
+            questions = context.questions if context else ()
+            entry = text if result.context_input is None else result.context_input
+            if entry:
+                questions = (*questions, entry)
+            questions = (questions[0], *questions[1:][-3:])
+            self.dialog.record(
+                key, message_id, sent,
+                DialogContext(role, questions, result.text[:3000], result.choices, result.sources),
+                pending=result.kind == "clarify",
+            )
+
     def handle(self, api, username, update):
         callback = update.get("callback_query", {})
         message = callback.get("message", {}) if callback else update.get("message", {})
@@ -146,23 +202,7 @@ class Interface:
                     return
                 self.roles.pop(chat_id, None)
         elif text and self.backend:
-            streaming, show_sources = self.preferences_for(chat_id)
-            draft = AnswerDraft(api, chat_id, message.get("message_id") or update.get("update_id") or 1)
-            options = {}
-            if streaming:
-                draft.thinking()
-                if draft.available:
-                    options["on_preview"] = draft.preview
-            try:
-                answer, sources = self.backend.answer(update, text, **options)
-            except (KnowledgeError, ModelRequestError, RegistryError) as error:
-                LOGGER.warning("Question backend unavailable (%s)", type(error).__name__)
-                answer, sources = "Не удалось получить ответ. Попробуйте позже.", []
-            finally:
-                draft.stop()
-            picture = self.picture_for(update, text, sources)
-            send_answer(api, chat_id, answer, sources if show_sources else [], question_date=message.get("date"),
-                        picture=picture)
+            self.answer_question(api, update, message, text)
             return
         answer, rows = self.settings_page(chat_id) if text == "/settings" else message_page(text, self.roles.get(chat_id))
         send_timed(api, "sendMessage", {"chat_id": chat_id, "reply_markup": reply_markup(rows)}, message.get("date"),

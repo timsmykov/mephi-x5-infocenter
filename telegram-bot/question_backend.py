@@ -2,6 +2,7 @@
 import logging
 import os
 import re
+from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
 
@@ -15,6 +16,15 @@ DEFAULT_EFFORT = "high"
 DEFAULT_BUDGET = 12_000
 NO_EVIDENCE = "В доступных материалах не нашёл подтверждённого ответа. Попробуйте уточнить вопрос."
 LOGGER = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class Answer:
+    text: str
+    sources: tuple = ()
+    kind: str = "answer"
+    choices: tuple = ()
+    context_input: str | None = None
 
 
 def from_environment():
@@ -69,29 +79,48 @@ class QuestionBackend:
                 titles[chunk] = Citation(row.get("source_id", self.knowledge.source_id), slug, row["chunk_id"], row.get("title") or slug)
                 yield {"id": chunk, "text": text}
 
-    def answer(self, update, question, *, on_preview=None):
-        found = self.search_rows(update, question)
+    def answer(self, update, question, *, on_preview=None, context=None):
+        search_question = question
+        options = {"on_preview": on_preview} if on_preview is not None else {}
+        if context:
+            previous_answer = context.answer
+            choices = context.choices
+            if context.sources and not all(
+                self.knowledge.open_chunk(update, ref.source_id, ref.slug, ref.chunk_id)
+                for ref in context.sources
+            ):
+                previous_answer, choices = "", ()
+            focus = self.resolve_choice(question, choices)
+            if focus is None:
+                return Answer("Укажите номер варианта или напишите ответ словами.", context.sources, "clarify", choices, "")
+            search_question = " ".join((*context.questions, focus))
+            options["conversation"] = {
+                "previous_user_messages": context.questions, "previous_bot_message": previous_answer,
+            }
+            question = focus
+
+        found = self.search_rows(update, search_question)
         titles = {}
         evidence = list(self.chunks(found, titles))
-        faq = {row["slug"]: row.get("title") or row["slug"]
-               for row in found if row["slug"].startswith(FAQ_PREFIX)}
-        try:
-            candidates = list(self.cards(update, faq))
-            selected, _ = self.models.choose_faq(question, candidates, minimum_probability=FAQ_THRESHOLD)
-        except ModelRequestError:
-            LOGGER.warning("FAQ selection unavailable. Continuing with authorized search results.")
-            selected = None
-        if selected:
-            citation = next((ref for ref in titles.values() if ref.slug == selected["id"]), None)
-            return selected["answer"], [citation] if citation else [faq[selected["id"]]]
+        if not context:
+            faq = {row["slug"]: row.get("title") or row["slug"]
+                   for row in found if row["slug"].startswith(FAQ_PREFIX)}
+            try:
+                candidates = list(self.cards(update, faq))
+                selected, _ = self.models.choose_faq(question, candidates, minimum_probability=FAQ_THRESHOLD)
+            except ModelRequestError:
+                LOGGER.warning("FAQ selection unavailable. Continuing with authorized search results.")
+                selected = None
+            if selected:
+                citation = next((ref for ref in titles.values() if ref.slug == selected["id"]), None)
+                return Answer(selected["answer"], (citation or faq[selected["id"]],))
         if not evidence:
-            return NO_EVIDENCE, []
-        options = {"on_preview": on_preview} if on_preview is not None else {}
+            return Answer(NO_EVIDENCE, kind="no_evidence", context_input=question if context else None)
         result, _ = self.models.generate(question, evidence, effort=DEFAULT_EFFORT, budget=DEFAULT_BUDGET,
                                          allow_followup=True, **options)
         if result["kind"] == "no_evidence":
             query = " ".join(result.get("search_query", "").split())
-            if query and len(query) <= 300 and query.casefold() != " ".join(question.split()).casefold():
+            if query and len(query) <= 300 and query.casefold() != " ".join(search_question.split()).casefold():
                 try:
                     extra = list(islice(self.chunks(self.search_rows(update, query), titles), 10))
                     if extra:
@@ -99,4 +128,17 @@ class QuestionBackend:
                                                          effort=DEFAULT_EFFORT, budget=DEFAULT_BUDGET, **options)
                 except (KnowledgeError, ModelRequestError):
                     LOGGER.warning("Follow-up unavailable. Returning the first grounded result.")
-        return result["answer"] or NO_EVIDENCE, list(dict.fromkeys(titles[source] for source in result["sources"]))
+        refs = tuple(dict.fromkeys(titles[source] for source in result["sources"]))
+        choices = ()
+        if result["kind"] == "clarify":
+            choices = tuple(dict.fromkeys(
+                " ".join(choice.split()) for choice in result.get("choices", []) if choice.strip()
+            ))
+        return Answer(result["answer"] or NO_EVIDENCE, refs, result["kind"], choices, question if context else None)
+
+    @staticmethod
+    def resolve_choice(text, choices):
+        if choices and (number := re.fullmatch(r"([0-9]{1,3})[.)]?", text)):
+            index = int(number[1])
+            return choices[index - 1] if 1 <= index <= len(choices) else None
+        return text

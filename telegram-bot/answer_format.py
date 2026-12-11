@@ -231,6 +231,12 @@ def send_answer(api, chat_id, text, sources, *, question_date=None, picture=None
     if footer_units + timing_units + len(body[-1].encode("utf-16-le")) // 2 > RICH_PART_CHARS:
         body.append("")
 
+    delivered = []
+
+    def remember(message):
+        if isinstance(message, dict) and type(message.get("message_id")) is int:
+            delivered.append(message["message_id"])
+
     for index, part in enumerate(body):
         last = index == len(body) - 1
         foot = footer if last else ""
@@ -252,14 +258,14 @@ def send_answer(api, chat_id, text, sources, *, question_date=None, picture=None
             return {"rich_message": message}
 
         try:
-            send_timed(api, "sendRichMessage", {"chat_id": chat_id}, sent_at, rich_payload, uploads=uploads)
+            remember(send_timed(api, "sendRichMessage", {"chat_id": chat_id}, sent_at, rich_payload, uploads=uploads))
         except ApiError as exc:
             if exc.code not in (400, 404):
                 raise
             if media:
                 try:
-                    api.call("sendPhoto", {"chat_id": chat_id, "photo": "attach://snapshot",
-                                           "caption": "Снимок фрагмента из базы знаний"}, uploads=uploads)
+                    remember(api.call("sendPhoto", {"chat_id": chat_id, "photo": "attach://snapshot",
+                                                    "caption": "Снимок фрагмента из базы знаний"}, uploads=uploads))
                 except ApiError as photo_error:
                     if photo_error.code not in (400, 403, 404):
                         raise
@@ -267,8 +273,9 @@ def send_answer(api, chat_id, text, sources, *, question_date=None, picture=None
             plain = "\n\n".join(filter(None, (cleaned, foot)))
             fallback_parts = list(parts(plain, TEXT_PART_UNITS - timing_units))
             for block in fallback_parts[:-1]:
-                api.call("sendMessage", {"chat_id": chat_id, "text": block})
+                remember(api.call("sendMessage", {"chat_id": chat_id, "text": block}))
             if fallback_parts or sent_at:
                 tail = fallback_parts[-1] if fallback_parts else ""
-                send_timed(api, "sendMessage", {"chat_id": chat_id}, sent_at,
-                           lambda timing: {"text": "\n\n".join(filter(None, (tail, timing)))})
+                remember(send_timed(api, "sendMessage", {"chat_id": chat_id}, sent_at,
+                                    lambda timing: {"text": "\n\n".join(filter(None, (tail, timing)))}))
+    return delivered

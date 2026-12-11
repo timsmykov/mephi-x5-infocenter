@@ -7,9 +7,10 @@ from unittest.mock import Mock, patch
 
 from answer_models import AnswerModels, ModelRequestError, grounded_preview, read_response_stream
 
+from dialog import DialogContext
 from interface import Interface, ROLES
 from knowledge_backend import KnowledgeBackend
-from question_backend import QuestionBackend
+from question_backend import Answer, QuestionBackend
 from source_reference import Citation
 from answer_format import rich_body, send_answer
 from telegram_api import ApiError
@@ -67,7 +68,7 @@ class AnswerLengthTests(unittest.TestCase):
 class TelegramAnswerTests(unittest.TestCase):
     def test_private_question_uses_backend_and_renders_safely(self):
         backend = Mock()
-        backend.answer.return_value = ("Режим <обычный>", ["Регламент"])
+        backend.answer.return_value = Answer("Режим <обычный>", ("Регламент",))
         api = Mock()
         ui = Interface(backend)
         ui.callback_page("role:director", 42)
@@ -83,7 +84,7 @@ class TelegramAnswerTests(unittest.TestCase):
 
     def test_rich_error_falls_back_to_plain_text(self):
         backend = Mock()
-        backend.answer.return_value = ("Ответ", [])
+        backend.answer.return_value = Answer("Ответ")
         api = Mock()
         api.call.side_effect = [True, ApiError("sendRichMessage", 400), None]
         Interface(backend).handle(api, "bot", {
@@ -93,7 +94,7 @@ class TelegramAnswerTests(unittest.TestCase):
 
     def test_timing_uses_telegram_send_date_even_if_sources_are_hidden(self):
         backend = Mock()
-        backend.answer.return_value = ("Ответ", ["Закрытая подпись"])
+        backend.answer.return_value = Answer("Ответ", ("Закрытая подпись",))
         api = Mock()
         api.call.side_effect = [True, {"message_id": 7, "date": 104}, True]
         interface = Interface(backend)
@@ -110,7 +111,7 @@ class TelegramAnswerTests(unittest.TestCase):
 
     def test_plain_fallback_keeps_timing(self):
         backend = Mock()
-        backend.answer.return_value = ("Ответ", [])
+        backend.answer.return_value = Answer("Ответ")
         api = Mock()
         api.call.side_effect = [True, ApiError("sendRichMessage", 400), {"message_id": 7, "date": 102}]
         with patch("answer_format.time", return_value=102.4):
@@ -134,7 +135,7 @@ class TelegramAnswerTests(unittest.TestCase):
         ]
         update = {"message": {"from": {"id": 42}}}
         backend = QuestionBackend(knowledge, models)
-        self.assertEqual(backend.answer(update, "Вопрос"), ("Ответ", [Citation("test", "two", 2, "Источник 2")]))
+        self.assertEqual(backend.answer(update, "Вопрос"), Answer("Ответ", (Citation("test", "two", 2, "Источник 2"),)))
         self.assertEqual(knowledge.search.call_args_list[1].args, (update, "Кто ведёт учёт?"))
         first_call, next_call = models.generate.call_args_list
         self.assertEqual(first_call.kwargs, {"effort": "high", "budget": 12000, "allow_followup": True})
@@ -150,9 +151,76 @@ class TelegramAnswerTests(unittest.TestCase):
         models.generate.return_value = (
             {"kind": "no_evidence", "answer": "Источника не хватает", "sources": ["one#1"], "search_query": "Уточнение"}, {}
         )
-        self.assertEqual(QuestionBackend(knowledge, models).answer({}, "Вопрос"), ("Источника не хватает", [Citation("test", "one", 1, "one")]))
+        self.assertEqual(QuestionBackend(knowledge, models).answer({}, "Вопрос"), Answer("Источника не хватает", (Citation("test", "one", 1, "one"),), "no_evidence"))
         self.assertEqual(knowledge.search.call_count, 2)
         self.assertEqual(models.generate.call_count, 1)
+
+
+class DialogTests(unittest.TestCase):
+    @staticmethod
+    def event(message_id, text, reply=None):
+        msg = {"chat": {"id": 42, "type": "private"}, "from": {"id": 42},
+               "message_id": message_id, "text": text}
+        if reply is not None:
+            msg["reply_to_message"] = {"message_id": reply}
+        return {"message": msg}
+
+    def test_followup_routing_survives_restart_and_matches_explicit_reply(self):
+        backend = Mock()
+        backend.knowledge.registry.resolve.return_value = "staff"
+        backend.answer.side_effect = [
+            Answer("Какого менеджера?", kind="clarify", choices=("По транспорту", "По направлению")),
+            Answer("Регламент транспорта", context_input="По транспорту"),
+            Answer("Новый вопрос"),
+            Answer("Детали регламента"),
+        ]
+        api = Mock()
+        ids = iter([11, 13, 15, 17])
+        api.call.side_effect = lambda method, *args, **kwargs: (
+            {"message_id": next(ids)} if method == "sendRichMessage" else True
+        )
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "dialog.sqlite"
+            ui = Interface(backend, preferences_path=path)
+            ui.handle(api, "bot", self.event(10, "Расскажи регламент менеджера"))
+            self.assertIn("<li><p>По транспорту</p></li>", api.call.call_args.args[1]["rich_message"]["html"])
+            ui.preferences.close()
+            reopened = Interface(backend, preferences_path=path)
+            reopened.handle(api, "bot", self.event(12, "1"))
+            reopened.handle(api, "bot", self.event(14, "Как открыть кассу?"))
+            reopened.handle(api, "bot", self.event(16, "Подробнее", 13))
+            reopened.handle(api, "bot", self.event(16, "Подробнее", 13))
+            reopened.preferences.close()
+        first, follow, fresh, reply = backend.answer.call_args_list
+        self.assertNotIn("context", first.kwargs)
+        self.assertEqual(follow.kwargs["context"].questions, ("Расскажи регламент менеджера",))
+        self.assertNotIn("context", fresh.kwargs)
+        self.assertEqual(reply.kwargs["context"].questions, ("Расскажи регламент менеджера", "По транспорту"))
+        self.assertEqual(reply.kwargs["context"].answer, "Регламент транспорта")
+
+    def test_number_choice_expands_search_and_revalidates_previous_sources(self):
+        knowledge = Mock()
+        knowledge.search.return_value = [{"slug": "one", "source_id": "test", "chunk_id": 1, "chunk_text": "Правило"}]
+        knowledge.open_chunk.return_value = {"type": "note"}
+        models = Mock()
+        models.generate.return_value = ({"kind": "answer", "answer": "Детали", "sources": ["one#1"]}, {})
+        source = Citation("test", "prior", 2, "Источники")
+        context = DialogContext("staff", ("Регламент менеджера",), "Какого менеджера?",
+                                ("По транспорту", "По направлению"), (source,))
+        backend = QuestionBackend(knowledge, models)
+        update = self.event(12, "1")
+        result = backend.answer(update, "1", context=context)
+        self.assertEqual(result.context_input, "По транспорту")
+        knowledge.open_chunk.assert_called_once_with(update, "test", "prior", 2)
+        knowledge.search.assert_called_once_with(update, "Регламент менеджера По транспорту", types=["note"])
+        self.assertEqual(models.generate.call_args.args[0], "По транспорту")
+        self.assertEqual(models.generate.call_args.kwargs["conversation"]["previous_bot_message"], "Какого менеджера?")
+        models.choose_faq.assert_not_called()
+
+        knowledge.open_chunk.return_value = None
+        backend.answer(update, "1", context=context)
+        self.assertEqual(models.generate.call_args.args[0], "1")
+        self.assertEqual(models.generate.call_args.kwargs["conversation"]["previous_bot_message"], "")
 
 
 class SourceAndRichTests(unittest.TestCase):
