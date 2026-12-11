@@ -49,7 +49,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--key-stdin", action="store_true", help="Read the existing key from stdin.")
     parser.add_argument("--report", type=Path, required=True)
-    parser.add_argument("--cases", type=Path, default=ROOT / "scripts" / "decisions-pilot-cases.json")
+    parser.add_argument("--cases", type=Path, default=Path(__file__).with_name("fixtures") / "decisions-pilot-cases.json")
     args = parser.parse_args()
     data = json.loads(args.cases.read_text())
     key = sys.stdin.read().strip() if args.key_stdin else os.environ.get("OPENAI_API_KEY")

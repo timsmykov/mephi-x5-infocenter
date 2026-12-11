@@ -11,6 +11,7 @@ services:
     volumes:
       - ./bot.py:/app/bot.py:ro
       - ./interface.py:/app/interface.py:ro
+      - ./menus.py:/app/menus.py:ro
       - ./question_backend.py:/app/question_backend.py:ro
       - ./knowledge_backend.py:/app/knowledge_backend.py:ro
       - ./answer_models.py:/app/answer_models.py:ro
