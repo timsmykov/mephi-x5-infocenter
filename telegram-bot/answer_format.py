@@ -2,7 +2,7 @@
 from html import escape
 import re
 from threading import Event, Lock, Thread
-from time import monotonic
+from time import monotonic, time
 
 from telegram_api import ApiError
 
@@ -107,22 +107,55 @@ class AnswerDraft:
         self.send(rich_body(preview))
 
 
-def send_answer(api, chat_id, text, sources):
+def send_timed(api, method, fields, question_date, render):
+    if type(question_date) is not int or question_date <= 0:
+        return api.call(method, {**fields, **render("")})
+
+    def elapsed(sent_at):
+        return f"Ответ за {max(0, sent_at - question_date)} с"
+
+    provisional = elapsed(int(time()))
+    sent = api.call(method, {**fields, **render(provisional)})
+    if isinstance(sent, dict) and type(sent.get("date")) is int and type(sent.get("message_id")) is int:
+        measured = elapsed(sent["date"])
+        if measured != provisional:
+            try:
+                api.call("editMessageText", {**fields, "message_id": sent["message_id"], **render(measured)})
+            except ApiError:
+                # The answer is already in the chat. The provisional timing stays visible.
+                pass
+    return sent
+
+
+def send_answer(api, chat_id, text, sources, *, question_date=None):
     footer = "Источники · " + " · ".join(sources) if sources else ""
     footer_units = len(footer.encode("utf-16-le")) // 2
     body = list(parts(text, RICH_PART_CHARS)) or [""]
-    if footer and footer_units + len(body[-1].encode("utf-16-le")) // 2 > RICH_PART_CHARS:
+    timing_units = 40 if question_date else 0
+    if footer_units + timing_units + len(body[-1].encode("utf-16-le")) // 2 > RICH_PART_CHARS:
         body.append("")
+
     for index, part in enumerate(body):
-        foot = footer if index == len(body) - 1 else ""
+        last = index == len(body) - 1
+        foot = footer if last else ""
+        sent_at = question_date if last else None
         rich = rich_body(part)
-        if foot:
-            rich += f"<footer>{escape(foot)}</footer>"
+
+        def rich_payload(timing):
+            caption = " · ".join(filter(None, (foot, timing)))
+            html = rich + (f"<footer>{escape(caption)}</footer>" if caption else "")
+            return {"rich_message": {"html": html}}
+
         try:
-            api.call("sendRichMessage", {"chat_id": chat_id, "rich_message": {"html": rich}})
+            send_timed(api, "sendRichMessage", {"chat_id": chat_id}, sent_at, rich_payload)
         except ApiError as exc:
             if exc.code not in (400, 404):
                 raise
             plain = "\n\n".join(filter(None, (part, foot)))
-            for fallback in parts(plain, TEXT_PART_UNITS):
-                api.call("sendMessage", {"chat_id": chat_id, "text": fallback})
+            fallback_parts = list(parts(plain, TEXT_PART_UNITS - timing_units))
+            for block in fallback_parts[:-1]:
+                api.call("sendMessage", {"chat_id": chat_id, "text": block})
+            if fallback_parts or sent_at:
+                tail = fallback_parts[-1] if fallback_parts else ""
+                send_timed(api, "sendMessage", {"chat_id": chat_id}, sent_at,
+                           lambda timing: {"text": "\n\n".join(filter(None, (tail, timing)))})

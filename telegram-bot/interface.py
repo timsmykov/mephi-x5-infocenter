@@ -2,7 +2,7 @@ import logging
 from dataclasses import dataclass
 from sqlite3 import Error as RegistryError, connect
 
-from answer_format import AnswerDraft, send_answer
+from answer_format import AnswerDraft, send_answer, send_timed
 from answer_models import ModelRequestError
 from knowledge_backend import KnowledgeError
 
@@ -287,7 +287,8 @@ class Interface:
                 answer, sources = "Не удалось получить ответ. Попробуйте позже.", []
             finally:
                 draft.stop()
-            send_answer(api, chat_id, answer, sources if show_sources else [])
+            send_answer(api, chat_id, answer, sources if show_sources else [], question_date=message.get("date"))
             return
         answer, rows = self.settings_page(chat_id) if text == "/settings" else message_page(text, self.roles.get(chat_id))
-        api.call("sendMessage", {"chat_id": chat_id, "text": answer, "reply_markup": reply_markup(rows)})
+        send_timed(api, "sendMessage", {"chat_id": chat_id, "reply_markup": reply_markup(rows)}, message.get("date"),
+                   lambda timing: {"text": answer + (f"\n\n{timing}" if timing else "")})

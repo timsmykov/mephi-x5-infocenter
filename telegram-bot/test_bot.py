@@ -89,6 +89,35 @@ class TelegramAnswerTests(unittest.TestCase):
         })
         self.assertEqual(api.call.call_args.args, ("sendMessage", {"chat_id": 42, "text": "Ответ"}))
 
+    def test_timing_uses_telegram_send_date_even_if_sources_are_hidden(self):
+        backend = Mock()
+        backend.answer.return_value = ("Ответ", ["Закрытая подпись"])
+        api = Mock()
+        api.call.side_effect = [True, {"message_id": 7, "date": 104}, True]
+        interface = Interface(backend)
+        interface.callback_page("settings:sources", 42)
+        event = {"message": {"chat": {"id": 42, "type": "private"}, "from": {"id": 42},
+                             "date": 100, "text": "Вопрос"}}
+        with patch("answer_format.time", return_value=103.8):
+            interface.handle(api, "bot", event)
+        draft, final, edit = [call.args for call in api.call.call_args_list]
+        self.assertEqual(draft[0], "sendRichMessageDraft")
+        self.assertIn("<footer>Ответ за 3 с</footer>", final[1]["rich_message"]["html"])
+        self.assertEqual((edit[0], edit[1]["message_id"]), ("editMessageText", 7))
+        self.assertIn("<footer>Ответ за 4 с</footer>", edit[1]["rich_message"]["html"])
+
+    def test_plain_fallback_keeps_timing(self):
+        backend = Mock()
+        backend.answer.return_value = ("Ответ", [])
+        api = Mock()
+        api.call.side_effect = [True, ApiError("sendRichMessage", 400), {"message_id": 7, "date": 102}]
+        with patch("answer_format.time", return_value=102.4):
+            Interface(backend).handle(api, "bot", {
+                "message": {"chat": {"id": 42, "type": "private"}, "date": 100, "text": "Вопрос"}
+            })
+        self.assertEqual(api.call.call_args.args,
+                         ("sendMessage", {"chat_id": 42, "text": "Ответ\n\nОтвет за 2 с"}))
+
     def test_followup_search_reuses_sender_and_adds_only_new_chunks(self):
         knowledge = Mock()
         first = {"slug": "one", "title": "Источник 1", "chunk_id": 1, "chunk_text": "Данные"}
