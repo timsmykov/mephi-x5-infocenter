@@ -42,7 +42,7 @@ def test_semantic(backend, events, cases, allowed_by_role):
         row = {"role": role, "question": question, "target": target}
         results.append(row)
         try:
-            returned = search_slugs(backend.search(events[role], question))
+            returned = search_slugs(backend.search(events[role], question, limit=10))
         except KnowledgeError as exc:
             row.update(status="query_error", error_code=exc.code)
             continue
@@ -126,7 +126,7 @@ def run(endpoint, policy, tokens, keyword_only=False, semantic_only=False):
                     if "original_sha256" in record:
                         assert data["frontmatter"]["original_sha256"] == record["original_sha256"], (role, "sha256", slug)
                         assert data["frontmatter"]["original_edition_status"] == record["edition_status"], (role, "edition", slug)
-                found = set(search_slugs(backend.search(event, record["marker"], semantic=False)))
+                found = set(search_slugs(backend.search(event, record["marker"], semantic=False, limit=10)))
                 assert (slug in found) == (slug in allowed), (role, "keyword", slug)
                 blocked_here = (found & allowed_by_role["management"]) - allowed
                 assert not blocked_here, (role, "keyword leak", blocked_here)

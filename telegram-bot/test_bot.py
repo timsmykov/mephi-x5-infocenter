@@ -1,6 +1,16 @@
+import io
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import Mock, patch
+
+from answer_models import AnswerModels, ModelRequestError, grounded_preview, read_response_stream
 
 from interface import Interface, ROLES
+from knowledge_backend import KnowledgeBackend
+from question_backend import QuestionBackend
+from telegram_api import ApiError
 
 
 class BotTests(unittest.TestCase):
@@ -17,6 +27,185 @@ class BotTests(unittest.TestCase):
             _, roles = ui.callback_page("roles", 42)
             self.assertEqual(len(roles), 3)
             self.assertNotIn(42, ui.roles)
+
+class AnswerLengthTests(unittest.TestCase):
+    def test_api_budget_and_visible_token_limit(self):
+        models = AnswerModels("test")
+        evidence = [{"id": "test-source", "text": "Allowed content"}]
+        for tokens in (5000, 5001):
+            with self.subTest(tokens=tokens):
+                answer = {"kind": "answer", "answer": "Текст", "sources": ["test-source"]}
+                response = {
+                    "status": "completed",
+                    "reasoning": {"effort": "max"},
+                    "output": [{"content": [{"type": "output_text", "text": json.dumps(answer)}]}],
+                }
+                stats = {"usage": {"output_tokens": tokens + 7500,
+                                   "output_tokens_details": {"reasoning_tokens": 7500}}}
+                with patch.object(models, "request", return_value=(response, stats)) as request:
+                    if tokens == 5000:
+                        self.assertEqual(models.generate("Question", evidence)[0], answer)
+                    else:
+                        with self.assertRaisesRegex(ModelRequestError, "visible token budget"):
+                            models.generate("Question", evidence)
+                endpoint, payload = request.call_args.args
+                self.assertEqual(endpoint, "responses")
+                self.assertEqual(payload["max_output_tokens"], 24576)
+
+    def test_faq_probability_without_a_matching_card(self):
+        models = AnswerModels("test")
+        card = {"id": "pickup", "answer": "В зоне выдачи", "condition": "Оплата подтверждена"}
+        data = {"answers": [{"name": "faq", "type": "choice", "choice": "pickup",
+                             "probabilities": [{"value": "pickup", "probability": 0.59}]}]}
+        with patch.object(models, "request", return_value=(data, {})):
+            self.assertIsNone(models.choose_faq("Вопрос", [card], minimum_probability=0.60)[0])
+            self.assertEqual(models.choose_faq("Вопрос", [card], minimum_probability=0.59)[0], card)
+
+
+class TelegramAnswerTests(unittest.TestCase):
+    def test_private_question_uses_backend_and_renders_safely(self):
+        backend = Mock()
+        backend.answer.return_value = ("Режим <обычный>", ["Регламент"])
+        api = Mock()
+        ui = Interface(backend)
+        ui.callback_page("role:director", 42)
+        update = {"message": {"chat": {"id": 42, "type": "private"}, "from": {"id": 42}, "text": "Что с РЦ?"}}
+        ui.handle(api, "bot", update)
+        self.assertEqual(backend.answer.call_args.args, (update, "Что с РЦ?"))
+        self.assertTrue(callable(backend.answer.call_args.kwargs["on_preview"]))
+        self.assertIn("<tg-thinking>", api.call.call_args_list[0].args[1]["rich_message"]["html"])
+        method, fields = api.call.call_args.args
+        self.assertEqual(method, "sendRichMessage")
+        self.assertIn("&lt;обычный&gt;", fields["rich_message"]["html"])
+        self.assertIn("<footer>Источники · Регламент</footer>", fields["rich_message"]["html"])
+
+    def test_rich_error_falls_back_to_plain_text(self):
+        backend = Mock()
+        backend.answer.return_value = ("Ответ", [])
+        api = Mock()
+        api.call.side_effect = [True, ApiError("sendRichMessage", 400), None]
+        Interface(backend).handle(api, "bot", {
+            "message": {"chat": {"id": 42, "type": "private"}, "from": {"id": 42}, "text": "Вопрос"}
+        })
+        self.assertEqual(api.call.call_args.args, ("sendMessage", {"chat_id": 42, "text": "Ответ"}))
+
+    def test_timing_uses_telegram_send_date_even_if_sources_are_hidden(self):
+        backend = Mock()
+        backend.answer.return_value = ("Ответ", ["Закрытая подпись"])
+        api = Mock()
+        api.call.side_effect = [True, {"message_id": 7, "date": 104}, True]
+        interface = Interface(backend)
+        interface.callback_page("settings:sources", 42)
+        event = {"message": {"chat": {"id": 42, "type": "private"}, "from": {"id": 42},
+                             "date": 100, "text": "Вопрос"}}
+        with patch("answer_format.time", return_value=103.8):
+            interface.handle(api, "bot", event)
+        draft, final, edit = [call.args for call in api.call.call_args_list]
+        self.assertEqual(draft[0], "sendRichMessageDraft")
+        self.assertIn("<footer>Ответ за 3 с</footer>", final[1]["rich_message"]["html"])
+        self.assertEqual((edit[0], edit[1]["message_id"]), ("editMessageText", 7))
+        self.assertIn("<footer>Ответ за 4 с</footer>", edit[1]["rich_message"]["html"])
+
+    def test_plain_fallback_keeps_timing(self):
+        backend = Mock()
+        backend.answer.return_value = ("Ответ", [])
+        api = Mock()
+        api.call.side_effect = [True, ApiError("sendRichMessage", 400), {"message_id": 7, "date": 102}]
+        with patch("answer_format.time", return_value=102.4):
+            Interface(backend).handle(api, "bot", {
+                "message": {"chat": {"id": 42, "type": "private"}, "date": 100, "text": "Вопрос"}
+            })
+        self.assertEqual(api.call.call_args.args,
+                         ("sendMessage", {"chat_id": 42, "text": "Ответ\n\nОтвет за 2 с"}))
+
+    def test_followup_search_reuses_sender_and_adds_only_new_chunks(self):
+        knowledge = Mock()
+        first = {"slug": "one", "title": "Источник 1", "chunk_id": 1, "chunk_text": "Данные"}
+        second = {"slug": "two", "title": "Источник 2", "chunk_id": 2, "chunk_text": "Д" * 1400 + "Дополнение"}
+        knowledge.search.side_effect = [[first], [first, second]]
+        models = Mock()
+        models.choose_faq.return_value = (None, None)
+        models.generate.side_effect = [
+            ({"kind": "no_evidence", "answer": "Не найдено", "sources": [], "search_query": "Кто ведёт учёт?"}, {}),
+            ({"kind": "answer", "answer": "Ответ", "sources": ["two#2"]}, {}),
+        ]
+        update = {"message": {"from": {"id": 42}}}
+        backend = QuestionBackend(knowledge, models)
+        self.assertEqual(backend.answer(update, "Вопрос"), ("Ответ", ["Источник 2"]))
+        self.assertEqual(knowledge.search.call_args_list[1].args, (update, "Кто ведёт учёт?"))
+        first_call, next_call = models.generate.call_args_list
+        self.assertEqual(first_call.kwargs, {"effort": "high", "budget": 12000, "allow_followup": True})
+        self.assertEqual(next_call.kwargs, {"effort": "high", "budget": 12000})
+        self.assertEqual([row["id"] for row in next_call.args[1]], ["one#1", "two#2"])
+        self.assertTrue(next_call.args[1][1]["text"].endswith("Дополнение"))
+
+    def test_followup_with_no_new_chunks_keeps_initial_answer(self):
+        knowledge = Mock()
+        knowledge.search.return_value = [{"slug": "one", "chunk_id": 1, "chunk_text": "Данные"}]
+        models = Mock()
+        models.choose_faq.return_value = (None, None)
+        models.generate.return_value = (
+            {"kind": "no_evidence", "answer": "Источника не хватает", "sources": ["one#1"], "search_query": "Уточнение"}, {}
+        )
+        self.assertEqual(QuestionBackend(knowledge, models).answer({}, "Вопрос"), ("Источника не хватает", ["one"]))
+        self.assertEqual(knowledge.search.call_count, 2)
+        self.assertEqual(models.generate.call_count, 1)
+
+
+class StreamingTests(unittest.TestCase):
+    def test_partial_json_requires_authorized_citations(self):
+        value = '{"kind":"answer","sources":["ok"],"answer":"Строка\\nШаг 1'
+        self.assertEqual(grounded_preview(value, {"ok"}), "Строка\nШаг 1")
+        self.assertEqual(grounded_preview(value, {"different"}), "")
+        self.assertEqual(grounded_preview(value.replace("answer", "no_evidence", 1), {"ok"}), "")
+
+    def test_sse_deltas_are_forwarded_before_completion(self):
+        events = [
+            {"type": "response.output_text.delta", "delta": "Первый "},
+            {"type": "response.output_text.delta", "delta": "текст"},
+            {"type": "response.completed", "response": {"status": "completed"}},
+        ]
+        data = io.BytesIO(b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in events))
+        preview = []
+        self.assertEqual(read_response_stream(data, preview.append), {"status": "completed"})
+        self.assertEqual(preview, ["Первый ", "Первый текст"])
+
+    def test_start_has_no_role_gate_and_settings_survive_reopening(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "preferences.sqlite3"
+            interface = Interface(preferences_path=path)
+            api = Mock()
+            interface.handle(api, "bot", {"message": {"chat": {"id": 42, "type": "private"}, "text": "/start"}})
+            fields = api.call.call_args.args[1]
+            self.assertIn("Напишите вопрос", fields["text"])
+            callbacks = [button["callback_data"] for row in fields["reply_markup"]["inline_keyboard"] for button in row]
+            self.assertEqual(callbacks, ["examples", "settings"])
+            interface.callback_page("settings:streaming", 42)
+            interface.preferences.close()
+            reopened = Interface(preferences_path=path)
+            self.assertEqual(reopened.preferences_for(42), (False, True))
+            self.assertEqual(reopened.preferences_for(43), (True, True))
+            reopened.preferences.close()
+
+
+class CombinedSearchTests(unittest.TestCase):
+    def test_two_sources_use_sender_role_and_share_one_limit(self):
+        registry = Mock()
+        registry.resolve.return_value = "management"
+        keys = {"buyer": "buyer", "staff": "staff", "management": "manager"}
+        client = Mock()
+        client.call.side_effect = [
+            {"results": [{"slug": "one", "score": 0.9}, {"slug": "three", "score": 0.1}]},
+            [{"slug": "two", "score": 0.8}],
+        ]
+        with patch("knowledge_backend.GBrainClient", side_effect=lambda url, key: client if key.endswith("manager") else Mock()):
+            backend = KnowledgeBackend(registry, "http://example.test", "main", keys, extra_sources={
+                "b01": {role: "b01-" + key for role, key in keys.items()},
+            })
+        found = backend.search({}, "Вопрос", limit=2)
+        self.assertEqual([row["slug"] for row in found], ["one", "two"])
+        self.assertEqual([call.args[1]["source_id"] for call in client.call.call_args_list], ["main", "b01"])
+
 
 if __name__ == "__main__":
     unittest.main()
