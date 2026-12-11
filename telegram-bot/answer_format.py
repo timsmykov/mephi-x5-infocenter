@@ -221,7 +221,7 @@ def send_timed(api, method, fields, question_date, render, *, uploads=None):
     return sent
 
 
-def send_answer(api, chat_id, text, sources, *, question_date=None, picture=None):
+def send_answer(api, chat_id, text, sources, *, question_date=None, picture=None, reply_markup=None):
     labels = dict.fromkeys(source.title if isinstance(source, Citation) else source for source in sources)
     footer = "Источники · " + " · ".join(labels) if labels else ""
     footer_html = escape(footer)
@@ -241,6 +241,9 @@ def send_answer(api, chat_id, text, sources, *, question_date=None, picture=None
         last = index == len(body) - 1
         foot = footer if last else ""
         sent_at = question_date if last else None
+        fields = {"chat_id": chat_id}
+        if last and reply_markup:
+            fields["reply_markup"] = reply_markup
         rich = rich_body(part)
         media = last and picture
         uploads = {"snapshot": ("fragment.png", "image/png", picture)} if media else None
@@ -258,7 +261,7 @@ def send_answer(api, chat_id, text, sources, *, question_date=None, picture=None
             return {"rich_message": message}
 
         try:
-            remember(send_timed(api, "sendRichMessage", {"chat_id": chat_id}, sent_at, rich_payload, uploads=uploads))
+            remember(send_timed(api, "sendRichMessage", fields, sent_at, rich_payload, uploads=uploads))
         except ApiError as exc:
             if exc.code not in (400, 404):
                 raise
@@ -276,6 +279,6 @@ def send_answer(api, chat_id, text, sources, *, question_date=None, picture=None
                 remember(api.call("sendMessage", {"chat_id": chat_id, "text": block}))
             if fallback_parts or sent_at:
                 tail = fallback_parts[-1] if fallback_parts else ""
-                remember(send_timed(api, "sendMessage", {"chat_id": chat_id}, sent_at,
+                remember(send_timed(api, "sendMessage", fields, sent_at,
                                     lambda timing: {"text": "\n\n".join(filter(None, (tail, timing)))}))
     return delivered

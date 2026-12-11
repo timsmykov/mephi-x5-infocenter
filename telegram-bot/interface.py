@@ -9,6 +9,7 @@ from knowledge_backend import KnowledgeError
 from menus import (HOME_ACTIONS, ROLES, START, help_page, message_page, reply_markup, role_menu,
                    role_picker, topic_page)
 from source_reference import Citation, REFERENCE, excerpt_preview
+from support import Support
 
 LOGGER = logging.getLogger(__name__)
 SOURCE_ROLES = ("staff", "management")
@@ -19,6 +20,7 @@ class Interface:
         self.backend = backend
         self.preferences = connect(preferences_path)
         self.dialog = DialogStore(self.preferences)
+        self.support = Support(self.preferences, backend.models) if backend else None
         with self.preferences:
             self.preferences.execute("""
                 CREATE TABLE IF NOT EXISTS preferences (
@@ -168,14 +170,18 @@ class Interface:
         disclose_source = role in SOURCE_ROLES
         picture = self.picture_for(update, text, result.sources, disclose_source=disclose_source)
         visible_sources = result.sources if disclose_source and show_sources else []
+        questions = context.questions if context else ()
+        entry = text if result.context_input is None else result.context_input
+        if entry:
+            questions = (*questions, entry)
+        questions = (questions[0], *questions[1:][-3:])
+        markup = None
+        if can_record and self.support and result.kind == "no_evidence":
+            ticket_id = self.support.offer(key, message_id, role, questions)
+            markup = reply_markup([[("Обратиться в поддержку", f"support:{ticket_id}")]])
         sent = send_answer(api, chat_id, answer, visible_sources,
-                           question_date=date, picture=picture)
+                           question_date=date, picture=picture, reply_markup=markup)
         if can_record and sent:
-            questions = context.questions if context else ()
-            entry = text if result.context_input is None else result.context_input
-            if entry:
-                questions = (*questions, entry)
-            questions = (questions[0], *questions[1:][-3:])
             self.dialog.record(
                 key, message_id, sent,
                 DialogContext(role, questions, result.text[:3000], result.choices, result.sources),
@@ -193,6 +199,12 @@ class Interface:
         if callback:
             api.call("answerCallbackQuery", {"callback_query_id": callback["id"]})
             data = callback.get("data", "")
+            if self.support and (ticket := re.fullmatch(r"support:([1-9][0-9]{0,17})", data)):
+                sender_id = callback.get("from", {}).get("id")
+                if type(sender_id) is int:
+                    notice = self.support.submit((chat_id, sender_id), int(ticket[1]))
+                    api.call("sendMessage", {"chat_id": chat_id, "text": notice})
+                return
             role = self.reader_role(update) if data.startswith("settings") else "buyer"
             text, rows = self.callback_page(data, chat_id, role=role)
             if text == message.get("text") and reply_markup(rows) == message.get("reply_markup"):

@@ -12,6 +12,7 @@ services:
       - ./bot.py:/app/bot.py:ro
       - ./interface.py:/app/interface.py:ro
       - ./dialog.py:/app/dialog.py:ro
+      - ./support.py:/app/support.py:ro
       - ./menus.py:/app/menus.py:ro
       - ./question_backend.py:/app/question_backend.py:ro
       - ./knowledge_backend.py:/app/knowledge_backend.py:ro

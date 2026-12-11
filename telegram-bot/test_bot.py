@@ -259,6 +259,53 @@ class DialogTests(unittest.TestCase):
         self.assertEqual(models.generate.call_args.kwargs["conversation"]["previous_bot_message"], "")
 
 
+class SupportTicketTests(unittest.TestCase):
+    def test_only_no_evidence_offers_support_and_click_registers_once(self):
+        backend = Mock()
+        backend.knowledge.registry.resolve.return_value = "buyer"
+        backend.answer.side_effect = [Answer("Нет данных", kind="no_evidence"), Answer("Нужна деталь", kind="clarify")]
+        backend.models.summarize_ticket.return_value = "Покупатель уточняет условия доставки."
+        api = Mock()
+        ids = iter([101, 103])
+        api.call.side_effect = lambda method, fields, **opts: (
+            {"message_id": next(ids)} if method == "sendRichMessage" else {"message_id": 500}
+        )
+        ui = Interface(backend)
+        ui.preferences.execute("INSERT INTO preferences VALUES (42,0,1)")
+        ui.handle(api, "bot", DialogTests.event(100, "Что с доставкой?"))
+        button = api.call.call_args.args[1]["reply_markup"]["inline_keyboard"][0][0]
+        self.assertEqual(button["text"], "Обратиться в поддержку")
+        backend.models.summarize_ticket.assert_not_called()
+        ui.handle(api, "bot", DialogTests.event(102, "Сколько стоит?"))
+        self.assertNotIn("reply_markup", api.call.call_args.args[1])
+        callback = {"id": "test", "data": button["callback_data"], "from": {"id": 43},
+                    "message": {"chat": {"id": 42, "type": "private"}, "message_id": 101}}
+        ui.handle(api, "bot", {"callback_query": callback})
+        backend.models.summarize_ticket.assert_not_called()
+        callback["from"]["id"] = 42
+        ui.handle(api, "bot", {"callback_query": callback})
+        ui.handle(api, "bot", {"callback_query": callback})
+        backend.models.summarize_ticket.assert_called_once_with(["Что с доставкой?"])
+        notices = [call.args[1] for call in api.call.call_args_list if call.args[0] == "sendMessage"]
+        self.assertTrue(all(notice["chat_id"] == 42 for notice in notices))
+        self.assertIn("принято условной поддержкой", notices[-2]["text"])
+        self.assertIn("Покупатель уточняет условия доставки.", notices[-2]["text"])
+        self.assertIn("уже зарегистрировано", notices[-1]["text"])
+        self.assertEqual(ui.preferences.execute(
+            "SELECT status, summary FROM support_tickets"
+        ).fetchall(), [("registered", "Покупатель уточняет условия доставки.")])
+
+    def test_summary_failure_allows_retry(self):
+        backend = Mock()
+        backend.models.summarize_ticket.side_effect = [ModelRequestError("unavailable"), "Краткое описание"]
+        ui = Interface(backend)
+        ticket = ui.support.offer((42, 42), 100, "buyer", ["Вопрос"])
+        self.assertIn("Нажмите кнопку ещё раз", ui.support.submit((42, 42), ticket))
+        self.assertIn("принято условной поддержкой", ui.support.submit((42, 42), ticket))
+        self.assertIn("уже зарегистрировано", ui.support.submit((42, 42), ticket))
+        self.assertEqual(backend.models.summarize_ticket.call_count, 2)
+
+
 class SourceAndRichTests(unittest.TestCase):
     def test_sources_appear_only_in_footer(self):
         api = Mock()
