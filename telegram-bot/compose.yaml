@@ -1,7 +1,9 @@
 name: mephi-x5-telegram
 services:
   bot:
-    image: python:3.13-slim
+    image: mephi-x5-telegram:pilot
+    build:
+      context: .
     command: ["python", "-u", "/app/bot.py"]
     user: "65534:65534"
     environment:
@@ -13,6 +15,7 @@ services:
       - ./knowledge_backend.py:/app/knowledge_backend.py:ro
       - ./answer_models.py:/app/answer_models.py:ro
       - ./answer_format.py:/app/answer_format.py:ro
+      - ./source_reference.py:/app/source_reference.py:ro
       - ./telegram_api.py:/app/telegram_api.py:ro
       - ./avatar.jpg:/app/avatar.jpg:ro
     read_only: true
