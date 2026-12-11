@@ -66,6 +66,26 @@ class AnswerLengthTests(unittest.TestCase):
 
 
 class TelegramAnswerTests(unittest.TestCase):
+    def test_user_guide_answers_self_description_without_search(self):
+        backend = Mock()
+        ui = Interface(backend)
+        api = Mock()
+        for question in ("/about", "/help", "Что это вообще за система и зачем она нужна? Как этим пользоваться?",
+                         "Что такое Инфоцентр и как им пользоваться?",
+                         "Система, которой я сейчас пользуюсь, — Инфоцентр"):
+            with self.subTest(question=question):
+                ui.handle(api, "bot", {"message": {"chat": {"id": 42, "type": "private"}, "from": {"id": 42},
+                                                   "text": question}})
+                method, fields = api.call.call_args.args
+                self.assertEqual(method, "sendMessage")
+                self.assertIn("учебный Telegram-помощник", fields["text"])
+                self.assertIn("Обратиться в поддержку", fields["text"])
+        backend.answer.assert_not_called()
+        backend.answer.return_value = Answer("Инструкция")
+        event = {"message": {"chat": {"id": 42, "type": "private"}, "text": "Как пользоваться системой YMS?"}}
+        ui.handle(api, "bot", event)
+        self.assertEqual(backend.answer.call_args.args, (event, "Как пользоваться системой YMS?"))
+
     def test_private_question_uses_backend_and_renders_safely(self):
         backend = Mock()
         backend.knowledge.registry.resolve.return_value = "staff"
@@ -386,7 +406,7 @@ class StreamingTests(unittest.TestCase):
             fields = api.call.call_args.args[1]
             self.assertIn("Напишите вопрос", fields["text"])
             callbacks = [button["callback_data"] for row in fields["reply_markup"]["inline_keyboard"] for button in row]
-            self.assertEqual(callbacks, ["examples", "settings"])
+            self.assertEqual(callbacks, ["examples", "settings", "help"])
             interface.callback_page("settings:streaming", 42)
             interface.preferences.close()
             reopened = Interface(preferences_path=path)

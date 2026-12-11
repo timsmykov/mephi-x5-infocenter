@@ -49,6 +49,12 @@ class DialogStore:
         role, questions, answer, choices, sources = json.loads(row[0])
         return DialogContext(role, tuple(questions), answer, tuple(choices), tuple(Citation(*ref) for ref in sources))
 
+    def clear_pending(self, key):
+        with self.database:
+            self.database.execute(
+                "UPDATE dialog_turns SET pending=0 WHERE chat_id=? AND sender_id=? AND pending=1", key,
+            )
+
     def record(self, key, incoming_id, sent_ids, context, *, pending):
         refs = [(r.source_id, r.slug, r.chunk_id, r.title) for r in context.sources if isinstance(r, Citation)]
         data = json.dumps((context.role, context.questions, context.answer, context.choices, refs), ensure_ascii=False)
