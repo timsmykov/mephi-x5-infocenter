@@ -72,6 +72,9 @@ class TelegramAnswerTests(unittest.TestCase):
         api = Mock()
         for question in ("/about", "/help", "Что это вообще за система и зачем она нужна? Как этим пользоваться?",
                          "Что такое Инфоцентр и как им пользоваться?",
+                         "Расскажи мне про инфоцентр",
+                         "Расскажите, пожалуйста, об «Инфоцентре X5».",
+                         "Расскажи мне про Инфоцентр X5 и как им пользоваться",
                          "Система, которой я сейчас пользуюсь, — Инфоцентр"):
             with self.subTest(question=question):
                 ui.handle(api, "bot", {"message": {"chat": {"id": 42, "type": "private"}, "from": {"id": 42},
@@ -82,9 +85,11 @@ class TelegramAnswerTests(unittest.TestCase):
                 self.assertIn("Обратиться в поддержку", fields["text"])
         backend.answer.assert_not_called()
         backend.answer.return_value = Answer("Инструкция")
-        event = {"message": {"chat": {"id": 42, "type": "private"}, "text": "Как пользоваться системой YMS?"}}
-        ui.handle(api, "bot", event)
-        self.assertEqual(backend.answer.call_args.args, (event, "Как пользоваться системой YMS?"))
+        for question in ("Как пользоваться системой YMS?", "Расскажи мне про возвраты в Инфоцентре"):
+            with self.subTest(question=question):
+                event = {"message": {"chat": {"id": 42, "type": "private"}, "text": question}}
+                ui.handle(api, "bot", event)
+                self.assertEqual(backend.answer.call_args.args, (event, question))
 
     def test_private_question_uses_backend_and_renders_safely(self):
         backend = Mock()
