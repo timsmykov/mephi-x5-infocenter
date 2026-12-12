@@ -10,6 +10,8 @@ services:
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:?TELEGRAM_BOT_TOKEN is required}
     volumes:
       - ./bot.py:/app/bot.py:ro
+      - ./attachments.py:/app/attachments.py:ro
+      - ./ocr_worker.py:/app/ocr_worker.py:ro
       - ./interface.py:/app/interface.py:ro
       - ./dialog.py:/app/dialog.py:ro
       - ./support.py:/app/support.py:ro

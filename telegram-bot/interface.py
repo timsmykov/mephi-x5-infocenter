@@ -1,8 +1,10 @@
 import logging
 import re
 from sqlite3 import Error as RegistryError, connect
+from time import monotonic
 
-from answer_format import AnswerDraft, send_answer, send_timed
+from attachments import Attachment, AttachmentError, MAX_QUESTION, check_input
+from answer_format import AnswerDraft, parts, send_answer, send_timed
 from answer_models import ModelRequestError
 from dialog import DialogContext, DialogStore
 from knowledge_backend import KnowledgeError
@@ -13,6 +15,7 @@ from support import Support
 
 LOGGER = logging.getLogger(__name__)
 SOURCE_ROLES = ("staff", "management")
+FILE_MARKER = "\nВложение пользователя:\n"
 
 GUIDE_REQUEST = re.compile(
     r"(?:что (?:это (?:вообще )?за|такое) (?:система|бот|инфоцентр|база знаний)(?: [xх]5(?: мифи)?)?"
@@ -29,6 +32,7 @@ GUIDE_REQUEST = re.compile(
 class Interface:
     def __init__(self, backend=None, preferences_path=":memory:"):
         self.roles = {}
+        self.photos = {}
         self.backend = backend
         self.preferences = connect(preferences_path)
         self.dialog = DialogStore(self.preferences)
@@ -140,31 +144,122 @@ class Interface:
                     return excerpt_preview(title, page["window"]["text"])
         return None
 
-    def answer_question(self, api, update, message, text):
+    def offer_vision(self, api, message, attachment, notice):
+        chat_id = message["chat"]["id"]
+        sender = message["from"]["id"]
+        message_id = message["message_id"]
+        self.photos = {key: pair for key, pair in self.photos.items() if pair[0] > monotonic()}
+        self.photos[chat_id, sender, message_id] = (monotonic() + 600, attachment)
+        if len(self.photos) > 128:
+            del self.photos[next(iter(self.photos))]
+        return api.call("sendMessage", {
+            "chat_id": chat_id,
+            "link_preview_options": {"is_disabled": True},
+            "text": notice + "\n\nДля анализа предметов на фото можно отправить снимок в OpenAI. "
+                    "Используйте только учебные фото без людей, личных данных и реквизитов.",
+            "reply_markup": reply_markup([[("Отправить фото в OpenAI", f"vision:{message_id}")]]),
+        })
+
+    def analyze_photo(self, api, update, chat_id, original_id):
+        callback = update["callback_query"]
+        sender = callback["from"]["id"]
+        saved = self.photos.pop((chat_id, sender, original_id), None)
+        if not saved or saved[0] <= monotonic():
+            api.call("sendMessage", {"chat_id": chat_id, "text": "Пришлите фото ещё раз для нового анализа."})
+            return
+        attachment = saved[1]
+        # Use the button's message as a new turn, distinct from the original OCR result.
+        message = {"chat": callback["message"]["chat"], "from": callback["from"],
+                   "message_id": callback["message"]["message_id"]}
+        self.answer_question(api, update, message, "", vision=attachment)
+
+    def prepare_attachment(self, api, message, role, context, vision):
+        attachment = vision or Attachment.select(message)
+        check_input(attachment.caption)
+        chat_id = message["chat"]["id"]
+        key = (chat_id, message["from"]["id"])
+        if vision:
+            content = self.backend.models.describe_photo(attachment.read(api, vision=True))
+            if not content:
+                raise AttachmentError("Не удалось определить, что на фото. Опишите ситуацию текстом.")
+            photo = False
+        else:
+            details = attachment.read(api)
+            if details.get("skipped"):
+                pages = ", ".join(map(str, details["skipped"]))
+                raise AttachmentError(f"Не удалось прочитать страницы PDF ({pages}). "
+                                      "Пришлите нужную страницу отдельно или скопируйте её текст.")
+            content = details["text"]
+            photo = details.get("photo")
+        check_input(content)
+        if photo and attachment.caption.split(maxsplit=1)[:1] == ["/vision"]:
+            question = attachment.caption.removeprefix("/vision").strip()
+            self.offer_vision(api, message, Attachment(attachment.file_id, question),
+                              "Чтобы разобрать само изображение, подтвердите отправку снимка.")
+            return None
+        if not content:
+            self.offer_vision(api, message, attachment,
+                              "Не удалось уверенно прочитать текст. Пришлите более чёткий снимок.")
+            return None
+        if not vision and attachment.caption.casefold() in ("/ocr", "распознай текст", "прочитай текст"):
+            self.send_transcript(api, chat_id, content)
+            return None
+        if not attachment.caption and "?" not in content and not context:
+            notice = ("На фото вижу" if vision else "Распознал текст") + ":\n" + content[:600]
+            if len(content) > 600:
+                notice += "…"
+            notice += "\n\nЧто нужно узнать? Напишите вопрос следующим сообщением."
+            if photo:
+                sent = self.offer_vision(api, message, attachment, notice)
+            else:
+                sent = api.call("sendMessage", {"chat_id": chat_id, "text": notice,
+                                               "link_preview_options": {"is_disabled": True}})
+            self.dialog.record(key, message["message_id"], [sent["message_id"]],
+                               DialogContext(role, (FILE_MARKER + content,), "", (), (), True), pending=True)
+            return None
+        if len(attachment.caption) + len(content) > MAX_QUESTION:
+            raise AttachmentError("Сократите вопрос и текст вложения до 5 000 знаков.")
+        prefix = "На фото вижу: " + content + "\n\n" if vision else "По тексту вложения\n\n"
+        return attachment.caption + FILE_MARKER + content, prefix
+
+    def answer_question(self, api, update, message, text, *, vision=None):
         chat_id = message["chat"]["id"]
         sender_id = message.get("from", {}).get("id")
         message_id = message.get("message_id")
         key = (chat_id, sender_id)
         can_record = type(sender_id) is int and type(message_id) is int
-        if can_record and self.dialog.already_answered(key, message_id):
+        if can_record and not vision and self.dialog.already_answered(key, message_id):
             return
 
         reply_id = message.get("reply_to_message", {}).get("message_id")
         context = self.dialog.context(key, reply_id) if can_record else None
+        has_file = "photo" in message or "document" in message or vision is not None
+        if has_file and reply_id is None:
+            context = None
         streaming, show_sources = self.preferences_for(chat_id)
         draft = AnswerDraft(api, chat_id, message_id or update.get("update_id") or 1)
         options = {}
-        if streaming:
-            draft.thinking()
-            if draft.available:
-                options["on_preview"] = draft.preview
+        prefix = ""
         try:
+            check_input(text)
+            if streaming:
+                draft.thinking("Читаю вложение" if has_file else "Ищу ответ в базе знаний")
+                if draft.available:
+                    options["on_preview"] = draft.preview
             role = self.backend.knowledge.registry.resolve(update)
             if context and context.role == role:
                 options["context"] = context
             else:
                 context = None
+            if has_file:
+                prepared = self.prepare_attachment(api, message, role, context, vision)
+                if prepared is None:
+                    return
+                text, prefix = prepared
             result = self.backend.answer(update, text, **options)
+        except AttachmentError as error:
+            api.call("sendMessage", {"chat_id": chat_id, "text": str(error)})
+            return
         except (KnowledgeError, ModelRequestError, RegistryError) as error:
             LOGGER.warning("Question backend unavailable (%s)", type(error).__name__)
             result = None
@@ -175,12 +270,12 @@ class Interface:
         if result is None:
             send_answer(api, chat_id, "Не удалось получить ответ. Попробуйте позже.", [], question_date=date)
             return
-        answer = result.text
+        answer = prefix + result.text
         if result.choices:
             choices = "\n".join(f"{number}. {choice}" for number, choice in enumerate(result.choices, 1))
             answer += f"\n\n{choices}\n\nОтветьте номером или напишите свой вариант."
         disclose_source = role in SOURCE_ROLES
-        picture = self.picture_for(update, text, result.sources, disclose_source=disclose_source)
+        picture = self.picture_for(update, text.partition(FILE_MARKER)[0], result.sources, disclose_source=disclose_source)
         visible_sources = result.sources if disclose_source and show_sources else []
         questions = context.questions if context else ()
         entry = text if result.context_input is None else result.context_input
@@ -188,17 +283,26 @@ class Interface:
             questions = (*questions, entry)
         questions = (questions[0], *questions[1:][-3:])
         markup = None
+        transient = has_file or bool(context and context.transient)
         if can_record and self.support and result.kind == "no_evidence":
-            ticket_id = self.support.offer(key, message_id, role, questions)
+            ticket_questions = [q.partition(FILE_MARKER)[0] for q in questions]
+            ticket_id = self.support.offer(key, message_id, role, [q for q in ticket_questions if q] or
+                                           ["Пользователь просит уточнить вопрос по вложению."])
             markup = reply_markup([[("Обратиться в поддержку", f"support:{ticket_id}")]])
         sent = send_answer(api, chat_id, answer, visible_sources,
                            question_date=date, picture=picture, reply_markup=markup)
         if can_record and sent:
             self.dialog.record(
                 key, message_id, sent,
-                DialogContext(role, questions, result.text[:3000], result.choices, result.sources),
+                DialogContext(role, questions, result.text[:3000], result.choices, result.sources, transient),
                 pending=result.kind == "clarify",
             )
+
+    @staticmethod
+    def send_transcript(api, chat_id, content):
+        for part in parts(content, 4000):
+            api.call("sendMessage", {"chat_id": chat_id, "text": part,
+                                     "link_preview_options": {"is_disabled": True}})
 
     def handle(self, api, username, update):
         callback = update.get("callback_query", {})
@@ -211,6 +315,9 @@ class Interface:
         if callback:
             api.call("answerCallbackQuery", {"callback_query_id": callback["id"]})
             data = callback.get("data", "")
+            if self.backend and (photo := re.fullmatch(r"vision:(\d{1,15})", data)):
+                self.analyze_photo(api, update, chat_id, int(photo[1]))
+                return
             if self.support and (ticket := re.fullmatch(r"support:([1-9][0-9]{0,17})", data)):
                 sender_id = callback.get("from", {}).get("id")
                 if type(sender_id) is int:
@@ -232,6 +339,12 @@ class Interface:
             )
             return
 
+        if "photo" in message or "document" in message:
+            if self.backend:
+                self.answer_question(api, update, message, "")
+            else:
+                api.call("sendMessage", {"chat_id": chat_id, "text": "В этом режиме доступны только примеры."})
+            return
         text = message.get("text", "").strip()
         if text.startswith("/"):
             command, _, payload = text.partition(" ")
@@ -243,6 +356,9 @@ class Interface:
                 if self.backend and self.open_reference(api, update, chat_id, message.get("date"), payload.strip()):
                     return
                 self.roles.pop(chat_id, None)
+                sender = message.get("from", {}).get("id")
+                if type(sender) is int:
+                    self.dialog.clear_pending((chat_id, sender))
         elif text:
             normalized = " ".join(re.findall(r"[а-яёa-z0-9]+", text.casefold()))
             if GUIDE_REQUEST.fullmatch(normalized):

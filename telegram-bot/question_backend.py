@@ -16,6 +16,10 @@ DEFAULT_EFFORT = "high"
 DEFAULT_BUDGET = 12_000
 NO_EVIDENCE = "В доступных материалах не нашёл подтверждённого ответа. Попробуйте уточнить вопрос."
 LOGGER = logging.getLogger(__name__)
+SHIFT = re.compile(r"пересмен|смен[аеуыой]|передач\w* касс", re.I)
+DISCREPANCY = re.compile(r"недостач|расхожд|не хватает|не сход|разниц\w* (?:в кассе|по кассе)", re.I)
+QUANTITY = re.compile(r"\d[\d ,.]*\s*(?:₽|руб|%|балл|бонус)|сколько (?:бонус|балл)", re.I)
+CASH_AMOUNT = re.compile(r"(?<![\d.,])(\d{1,7}(?:[ \u00a0\u202f]\d{3}){0,2}(?:[.,]\d{1,2})?)\s*(?:₽|руб)", re.I)
 
 
 @dataclass(frozen=True)
@@ -25,6 +29,33 @@ class Answer:
     kind: str = "answer"
     choices: tuple = ()
     context_input: str | None = None
+
+
+def complete_reconciliation(question, answer, evidence, titles):
+    """Preserve independent threshold actions when the model mentions only one."""
+    amounts = CASH_AMOUNT.findall(question)
+    if len(amounts) != 1 or re.search(r"товар|остатк\w* на складе|инвентаризац", question, re.I):
+        return answer
+    amount = float("".join(amounts[0].split()).replace(",", "."))
+    source = "x5-1129-whole#page"
+    text = next((row["text"] for row in evidence if row["id"] == source), "")
+    missing = []
+    check = re.search(r"При расхождении более (\d+) рублей проводится внеплановая сверка[^.\n]*\.", text)
+    if check and amount > int(check[1]) and "видео" not in answer.text.lower():
+        missing.append(check[0])
+    escalation = re.search(
+        r"Расхождение по кассе > (\d+) рублей:\*+\s+\*\s+([^\n]+)\s+\*\s+([^\n]+)", text,
+    )
+    if escalation and amount > int(escalation[1]) and not all(
+        word in answer.text.lower() for word in ("управляющ", "аудит", "высок")
+    ):
+        missing.append(f"При расхождении свыше {escalation[1]} рублей:\n"
+                       f"• {escalation[2]}\n• {escalation[3]}")
+    if not missing:
+        return answer
+    sources = tuple(dict.fromkeys((*answer.sources, titles[source])))
+    return Answer(answer.text + "\n\n" + "\n".join(missing), sources,
+                  context_input=answer.context_input)
 
 
 def from_environment():
@@ -79,6 +110,23 @@ class QuestionBackend:
                 titles[chunk] = Citation(row.get("source_id", self.knowledge.source_id), slug, row["chunk_id"], row.get("title") or slug)
                 yield {"id": chunk, "text": text}
 
+    def shift_evidence(self, update, question, titles):
+        # The handover, reconciliation and holiday instructions live in different
+        # documents. Search may return a single chunk missing one of the thresholds.
+        slugs = ["x5-0248-whole", "x5-1129-whole"]
+        if re.search(r"праздни|нерабоч", question, re.I):
+            slugs.append("x5-0544-whole")
+        for slug in slugs:
+            page = self.knowledge.open(update, slug)
+            if not page or page.get("type") != "note" or page.get("slug") != slug:
+                continue
+            text = page.get("compiled_truth")
+            if not text or len(text) > 16000:
+                continue
+            ref = Citation(page["source_id"], slug, None, page.get("title") or slug)
+            titles[ref.chunk_key] = ref
+            yield {"id": ref.chunk_key, "text": text}
+
     def answer(self, update, question, *, on_preview=None, context=None):
         search_question = question
         options = {"on_preview": on_preview} if on_preview is not None else {}
@@ -99,10 +147,13 @@ class QuestionBackend:
             }
             question = focus
 
-        found = self.search_rows(update, search_question)
         titles = {}
-        evidence = list(self.chunks(found, titles))
-        if not context:
+        shift = SHIFT.search(search_question) and DISCREPANCY.search(search_question)
+        evidence = list(self.shift_evidence(update, search_question, titles)) if shift else []
+        found = self.search_rows(update, search_question)
+        expanded = {ref.slug for ref in titles.values()}
+        evidence.extend(self.chunks((row for row in found if row["slug"] not in expanded), titles))
+        if not context and not shift and not QUANTITY.search(question):
             faq = {row["slug"]: row.get("title") or row["slug"]
                    for row in found if row["slug"].startswith(FAQ_PREFIX)}
             try:
@@ -134,7 +185,10 @@ class QuestionBackend:
             choices = tuple(dict.fromkeys(
                 " ".join(choice.split()) for choice in result.get("choices", []) if choice.strip()
             ))
-        return Answer(result["answer"] or NO_EVIDENCE, refs, result["kind"], choices, question if context else None)
+        answer = Answer(result["answer"] or NO_EVIDENCE, refs, result["kind"], choices, question if context else None)
+        if shift and answer.kind == "answer":
+            return complete_reconciliation(search_question, answer, evidence, titles)
+        return answer
 
     @staticmethod
     def resolve_choice(text, choices):

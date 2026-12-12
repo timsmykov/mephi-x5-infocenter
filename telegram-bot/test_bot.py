@@ -16,9 +16,16 @@ from answer_format import rich_body, send_answer
 from telegram_api import ApiError
 
 
-class BotTests(unittest.TestCase):
+class InterfaceTests(unittest.TestCase):
+    def make_interface(self, *args, **kwargs):
+        ui = Interface(*args, **kwargs)
+        self.addCleanup(ui.preferences.close)
+        return ui
+
+
+class BotTests(InterfaceTests):
     def test_role_menus_and_all_nine_topics(self):
-        ui = Interface()
+        ui = self.make_interface()
         for role_id, role in ROLES.items():
             text, buttons = ui.callback_page("role:" + role_id, 42)
             self.assertIn(role.label, text)
@@ -31,7 +38,7 @@ class BotTests(unittest.TestCase):
             self.assertEqual(len(roles), 3)
             self.assertNotIn(42, ui.roles)
 
-class AnswerLengthTests(unittest.TestCase):
+class AnswerLengthTests(InterfaceTests):
     def test_api_budget_and_visible_token_limit(self):
         models = AnswerModels("test")
         evidence = [{"id": "test-source", "text": "Allowed content"}]
@@ -65,10 +72,10 @@ class AnswerLengthTests(unittest.TestCase):
             self.assertEqual(models.choose_faq("Вопрос", [card], minimum_probability=0.59)[0], card)
 
 
-class TelegramAnswerTests(unittest.TestCase):
+class TelegramAnswerTests(InterfaceTests):
     def test_user_guide_answers_self_description_without_search(self):
         backend = Mock()
-        ui = Interface(backend)
+        ui = self.make_interface(backend)
         api = Mock()
         for question in ("/about", "/help", "Что это вообще за система и зачем она нужна? Как этим пользоваться?",
                          "Что такое Инфоцентр и как им пользоваться?",
@@ -96,7 +103,7 @@ class TelegramAnswerTests(unittest.TestCase):
         backend.knowledge.registry.resolve.return_value = "staff"
         backend.answer.return_value = Answer("Режим <обычный>", ("Регламент",))
         api = Mock()
-        ui = Interface(backend)
+        ui = self.make_interface(backend)
         ui.callback_page("role:director", 42)
         update = {"message": {"chat": {"id": 42, "type": "private"}, "from": {"id": 42}, "text": "Что с РЦ?"}}
         ui.handle(api, "bot", update)
@@ -115,7 +122,7 @@ class TelegramAnswerTests(unittest.TestCase):
                 backend.knowledge.registry.resolve.return_value = role
                 source = Citation("test", "pickup", 1, "Памятка покупателя")
                 backend.answer.return_value = Answer("Заказ можно забрать. [[pickup#1]]", (source,))
-                ui = Interface(backend)
+                ui = self.make_interface(backend)
                 ui.callback_page("role:director" if role == "buyer" else "role:buyer", 42)
                 event = {"message": {"chat": {"id": 42, "type": "private"}, "from": {"id": 42},
                                      "text": "Где забрать заказ?", "message_id": 25}}
@@ -132,7 +139,7 @@ class TelegramAnswerTests(unittest.TestCase):
     def test_buyer_cannot_use_old_source_toggle(self):
         backend = Mock()
         backend.knowledge.registry.resolve.return_value = "buyer"
-        ui = Interface(backend)
+        ui = self.make_interface(backend)
         api = Mock()
         event = {"callback_query": {"id": "test", "data": "settings:sources", "from": {"id": 42},
                                    "message": {"chat": {"id": 42, "type": "private"}, "message_id": 17}}}
@@ -147,7 +154,7 @@ class TelegramAnswerTests(unittest.TestCase):
         backend.answer.return_value = Answer("Ответ")
         api = Mock()
         api.call.side_effect = [True, ApiError("sendRichMessage", 400), None]
-        Interface(backend).handle(api, "bot", {
+        self.make_interface(backend).handle(api, "bot", {
             "message": {"chat": {"id": 42, "type": "private"}, "from": {"id": 42}, "text": "Вопрос"}
         })
         self.assertEqual(api.call.call_args.args, ("sendMessage", {"chat_id": 42, "text": "Ответ"}))
@@ -158,7 +165,7 @@ class TelegramAnswerTests(unittest.TestCase):
         backend.answer.return_value = Answer("Ответ", ("Закрытая подпись",))
         api = Mock()
         api.call.side_effect = [True, {"message_id": 7, "date": 104}, True]
-        interface = Interface(backend)
+        interface = self.make_interface(backend)
         interface.callback_page("settings:sources", 42, role="management")
         event = {"message": {"chat": {"id": 42, "type": "private"}, "from": {"id": 42},
                              "date": 100, "text": "Вопрос"}}
@@ -176,7 +183,7 @@ class TelegramAnswerTests(unittest.TestCase):
         api = Mock()
         api.call.side_effect = [True, ApiError("sendRichMessage", 400), {"message_id": 7, "date": 102}]
         with patch("answer_format.time", return_value=102.4):
-            Interface(backend).handle(api, "bot", {
+            self.make_interface(backend).handle(api, "bot", {
                 "message": {"chat": {"id": 42, "type": "private"}, "date": 100, "text": "Вопрос"}
             })
         self.assertEqual(api.call.call_args.args,
@@ -217,7 +224,7 @@ class TelegramAnswerTests(unittest.TestCase):
         self.assertEqual(models.generate.call_count, 1)
 
 
-class DialogTests(unittest.TestCase):
+class DialogTests(InterfaceTests):
     @staticmethod
     def event(message_id, text, reply=None):
         msg = {"chat": {"id": 42, "type": "private"}, "from": {"id": 42},
@@ -242,11 +249,11 @@ class DialogTests(unittest.TestCase):
         )
         with TemporaryDirectory() as temp:
             path = Path(temp) / "dialog.sqlite"
-            ui = Interface(backend, preferences_path=path)
+            ui = self.make_interface(backend, preferences_path=path)
             ui.handle(api, "bot", self.event(10, "Расскажи регламент менеджера"))
             self.assertIn("<li><p>По транспорту</p></li>", api.call.call_args.args[1]["rich_message"]["html"])
             ui.preferences.close()
-            reopened = Interface(backend, preferences_path=path)
+            reopened = self.make_interface(backend, preferences_path=path)
             reopened.handle(api, "bot", self.event(12, "1"))
             reopened.handle(api, "bot", self.event(14, "Как открыть кассу?"))
             reopened.handle(api, "bot", self.event(16, "Подробнее", 13))
@@ -284,7 +291,7 @@ class DialogTests(unittest.TestCase):
         self.assertEqual(models.generate.call_args.kwargs["conversation"]["previous_bot_message"], "")
 
 
-class SupportTicketTests(unittest.TestCase):
+class SupportTicketTests(InterfaceTests):
     def test_only_no_evidence_offers_support_and_click_registers_once(self):
         backend = Mock()
         backend.knowledge.registry.resolve.return_value = "buyer"
@@ -295,7 +302,7 @@ class SupportTicketTests(unittest.TestCase):
         api.call.side_effect = lambda method, fields, **opts: (
             {"message_id": next(ids)} if method == "sendRichMessage" else {"message_id": 500}
         )
-        ui = Interface(backend)
+        ui = self.make_interface(backend)
         ui.preferences.execute("INSERT INTO preferences VALUES (42,0,1)")
         ui.handle(api, "bot", DialogTests.event(100, "Что с доставкой?"))
         button = api.call.call_args.args[1]["reply_markup"]["inline_keyboard"][0][0]
@@ -323,7 +330,7 @@ class SupportTicketTests(unittest.TestCase):
     def test_summary_failure_allows_retry(self):
         backend = Mock()
         backend.models.summarize_ticket.side_effect = [ModelRequestError("unavailable"), "Краткое описание"]
-        ui = Interface(backend)
+        ui = self.make_interface(backend)
         ticket = ui.support.offer((42, 42), 100, "buyer", ["Вопрос"])
         self.assertIn("Нажмите кнопку ещё раз", ui.support.submit((42, 42), ticket))
         self.assertIn("принято условной поддержкой", ui.support.submit((42, 42), ticket))
@@ -331,7 +338,7 @@ class SupportTicketTests(unittest.TestCase):
         self.assertEqual(backend.models.summarize_ticket.call_count, 2)
 
 
-class SourceAndRichTests(unittest.TestCase):
+class SourceAndRichTests(InterfaceTests):
     def test_sources_appear_only_in_footer(self):
         api = Mock()
         source = Citation("b01-pilot", "x5-0164-whole", 125, "Закрытый <регламент>")
@@ -377,14 +384,14 @@ class SourceAndRichTests(unittest.TestCase):
         api = Mock()
         event = {"message": {"chat": {"id": 42, "type": "private"}, "from": {"id": 42},
                              "text": "/start src_b01-pilot_x5-0164-whole_125"}}
-        Interface(backend).handle(api, "x5_sample_bot", event)
+        self.make_interface(backend).handle(api, "x5_sample_bot", event)
         backend.knowledge.open_chunk.assert_called_once_with(event, "b01-pilot", "x5-0164-whole", 125)
         self.assertIn("Фрагмент недоступен", api.call.call_args.args[1]["rich_message"]["html"])
         self.assertNotIn("x5-0164-whole", str(api.call.call_args))
         backend.answer.assert_not_called()
 
 
-class StreamingTests(unittest.TestCase):
+class StreamingTests(InterfaceTests):
     def test_partial_json_requires_authorized_citations(self):
         value = '{"kind":"answer","sources":["ok"],"answer":"Строка\\nШаг 1'
         self.assertEqual(grounded_preview(value, {"ok"}), "Строка\nШаг 1")
@@ -405,7 +412,7 @@ class StreamingTests(unittest.TestCase):
     def test_start_has_no_role_gate_and_settings_survive_reopening(self):
         with TemporaryDirectory() as temp:
             path = Path(temp) / "preferences.sqlite3"
-            interface = Interface(preferences_path=path)
+            interface = self.make_interface(preferences_path=path)
             api = Mock()
             interface.handle(api, "bot", {"message": {"chat": {"id": 42, "type": "private"}, "text": "/start"}})
             fields = api.call.call_args.args[1]
@@ -414,29 +421,30 @@ class StreamingTests(unittest.TestCase):
             self.assertEqual(callbacks, ["examples", "settings", "help"])
             interface.callback_page("settings:streaming", 42)
             interface.preferences.close()
-            reopened = Interface(preferences_path=path)
+            reopened = self.make_interface(preferences_path=path)
             self.assertEqual(reopened.preferences_for(42), (False, True))
             self.assertEqual(reopened.preferences_for(43), (True, True))
             reopened.preferences.close()
 
 
-class CombinedSearchTests(unittest.TestCase):
+class CombinedSearchTests(InterfaceTests):
     def test_two_sources_use_sender_role_and_share_one_limit(self):
         registry = Mock()
         registry.resolve.return_value = "management"
         keys = {"buyer": "buyer", "staff": "staff", "management": "manager"}
         client = Mock()
-        client.call.side_effect = [
-            {"results": [{"slug": "one", "score": 0.9}, {"slug": "three", "score": 0.1}]},
-            [{"slug": "two", "score": 0.8}],
-        ]
+        results = {
+            "main": {"results": [{"slug": "one", "score": 0.9}, {"slug": "three", "score": 0.1}]},
+            "b01": [{"slug": "two", "score": 0.8}],
+        }
+        client.call.side_effect = lambda method, args: results[args["source_id"]]
         with patch("knowledge_backend.GBrainClient", side_effect=lambda url, key: client if key.endswith("manager") else Mock()):
             backend = KnowledgeBackend(registry, "http://example.test", "main", keys, extra_sources={
                 "b01": {role: "b01-" + key for role, key in keys.items()},
             })
         found = backend.search({}, "Вопрос", limit=2, types=["note"])
         self.assertEqual([row["slug"] for row in found], ["one", "two"])
-        self.assertEqual([call.args[1]["source_id"] for call in client.call.call_args_list], ["main", "b01"])
+        self.assertCountEqual([call.args[1]["source_id"] for call in client.call.call_args_list], ["main", "b01"])
         self.assertTrue(all(call.args[1]["types"] == ["note"] for call in client.call.call_args_list))
 
 

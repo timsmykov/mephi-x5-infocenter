@@ -1,5 +1,8 @@
 """Read-only retrieval for trusted Telegram updates."""
 import json
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from http.client import HTTPException
 import re
 import sqlite3
 from threading import Lock
@@ -26,7 +29,7 @@ class ReaderRegistry:
         if message.get("chat", {}).get("type") != "private" or type(sender_id) is not int:
             return "buyer"
 
-        with sqlite3.connect(self.path) as connection:
+        with closing(sqlite3.connect(self.path)) as connection:
             assignment = connection.execute(
                 """SELECT role FROM telegram_assignments
                 WHERE telegram_user_id = ? AND revoked_at IS NULL
@@ -56,7 +59,18 @@ class GBrainClient:
 
     def call(self, tool, arguments):
         with self.lock:
-            return self.call_locked(tool, arguments)
+            try:
+                try:
+                    return self.call_locked(tool, arguments)
+                except KnowledgeError as exc:
+                    if exc.code != "http_404" or not self.session:
+                        raise
+                    # The server expired its MCP session. Retry this read once.
+                    self.session = None
+                    self.initialized = False
+                    return self.call_locked(tool, arguments)
+            except (KeyError, TypeError, AttributeError) as exc:
+                raise KnowledgeError("invalid_mcp_response") from exc
 
     def call_locked(self, tool, arguments):
         if not self.initialized:
@@ -120,7 +134,7 @@ class GBrainClient:
                     data = json.load(response)
         except HTTPError as exc:
             raise KnowledgeError(f"http_{exc.code}") from None
-        except (URLError, OSError, ValueError):
+        except (HTTPException, URLError, OSError, ValueError):
             raise KnowledgeError("invalid_mcp_response") from None
         if "error" in data:
             raise KnowledgeError(data["error"].get("code", "mcp_error"))
@@ -154,9 +168,11 @@ class KnowledgeBackend:
         if len(self.clients_by_source) == 1:
             return lookup(self.source_id, self.clients_by_source[self.source_id])
         rows = []
-        for source, clients in self.clients_by_source.items():
-            found = lookup(source, clients)
-            rows.extend(found["results"] if isinstance(found, dict) else found)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            searches = [pool.submit(lookup, source, clients) for source, clients in self.clients_by_source.items()]
+            for search in searches:
+                found = search.result()
+                rows.extend(found["results"] if isinstance(found, dict) else found)
         return sorted(rows, key=lambda row: row.get("score") or 0, reverse=True)[:limit]
 
     def open(self, update, slug):
@@ -165,13 +181,19 @@ class KnowledgeBackend:
             try:
                 return clients[role].call("get_page", {"slug": slug, "source_id": source})
             except KnowledgeError as exc:
-                if exc.code not in ("not_found", "page_not_found"):
+                if exc.code not in ("not_found", "page_not_found", "permission_denied"):
                     raise
         return None
 
     def open_chunk(self, update, source_id, slug, chunk_id):
         clients = self.clients_by_source.get(source_id)
         if not clients:
+            return None
+        if chunk_id is None:
+            page = self.open(update, slug)
+            if (page and page.get("source_id") == source_id and page.get("slug") == slug
+                    and page.get("type") == "note" and page.get("compiled_truth")):
+                return {**page, "window": {"text": page["compiled_truth"]}}
             return None
         role = self.registry.resolve(update)
         try:
