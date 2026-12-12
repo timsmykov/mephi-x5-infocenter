@@ -11,12 +11,12 @@ REFERENCE = re.compile(r"(src|snap)_([a-z0-9-]+)_([a-z0-9-]+)_([1-9][0-9]{0,15})
 class Citation:
     source_id: str
     slug: str
-    chunk_id: int
+    chunk_id: int | None
     title: str
 
     @property
     def chunk_key(self):
-        return f"{self.slug}#{self.chunk_id}"
+        return f"{self.slug}#{self.chunk_id if self.chunk_id is not None else 'page'}"
 
 
 def excerpt_preview(title, text):
@@ -43,7 +43,7 @@ def excerpt_preview(title, text):
         draw.text((40, y), line, fill="#342e3c", font=regular)
         y += 32
     if cropped:
-        draw.text((40, y + 6), "Продолжение доступно по ссылке на фрагмент.", fill="#61556a", font=regular)
+        draw.text((40, y + 6), "На снимке показано начало фрагмента.", fill="#61556a", font=regular)
     output = BytesIO()
     image.save(output, format="PNG")
     return output.getvalue()

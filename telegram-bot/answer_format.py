@@ -177,8 +177,8 @@ class AnswerDraft:
             if self.available and monotonic() - self.last_sent >= 20:
                 self.send(None, refresh=True)
 
-    def thinking(self):
-        if self.send("<tg-thinking>Ищу ответ в базе знаний</tg-thinking>"):
+    def thinking(self, status="Ищу ответ в базе знаний"):
+        if self.send(f"<tg-thinking>{escape(status)}</tg-thinking>"):
             self.worker = Thread(target=self.renew, daemon=True)
             self.worker.start()
         else:

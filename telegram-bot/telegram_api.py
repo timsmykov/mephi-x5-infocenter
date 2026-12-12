@@ -1,4 +1,6 @@
 import json
+import re
+from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from uuid import uuid4
@@ -36,6 +38,25 @@ def encode_request(fields, uploads):
 class Telegram:
     def __init__(self, token):
         self.api = f"https://api.telegram.org/bot{token}"
+        self.files = f"https://api.telegram.org/file/bot{token}"
+
+    def download(self, file_id, limit):
+        info = self.call("getFile", {"file_id": file_id}, timeout=6)
+        path = info.get("file_path", "")
+        if not re.fullmatch(r"(?:[\w-]+/)*[\w-]+(?:\.[\w]+)?", path):
+            raise ApiError("getFile")
+        if info.get("file_size", 0) > limit:
+            raise ApiError("getFile", 413)
+        try:
+            with urlopen(f"{self.files}/{path}", timeout=8) as response:
+                data = response.read(limit + 1)
+        except (HTTPException, OSError, ValueError):
+            raise ApiError("download") from None
+        if len(data) > limit:
+            raise ApiError("download", 413)
+        if not data or (info.get("file_size") and len(data) != info["file_size"]):
+            raise ApiError("download")
+        return data
 
     def call(self, method, fields=None, *, uploads=None, timeout=12):
         data, content_type = encode_request(fields or {}, uploads)
@@ -51,7 +72,7 @@ class Telegram:
                 except (ValueError, OSError):
                     pass
             raise ApiError(method, error.code, retry_after) from None
-        except (URLError, OSError, ValueError):
+        except (HTTPException, URLError, OSError, ValueError):
             raise ApiError(method) from None
 
         if not payload.get("ok"):
