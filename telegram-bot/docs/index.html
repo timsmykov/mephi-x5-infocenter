@@ -1,0 +1,53 @@
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="robots" content="noindex,nofollow"><title>База знаний · Инфоцентр</title>
+<style>
+*{box-sizing:border-box}body{background:#f5f7f2;color:#132d24;margin:0;font:16px/1.53 -apple-system,BlinkMacSystemFont,Arial,sans-serif}
+main{width:min(810px,100%);margin:auto;padding:24px clamp(16px,4vw,36px) 90px}
+header,form{display:flex;align-items:center;gap:8px}header{justify-content:space-between;margin-bottom:38px;font-weight:650}header span{font-size:14px;color:#42755c}
+h1{font-size:clamp(30px,5vw,47px);line-height:1.04;letter-spacing:-.04em;margin:0 0 20px}
+a,button,input{appearance:none;font:inherit;border:none;border-radius:12px;padding:13px 15px}
+button,a{background:#15523a;color:white;cursor:pointer;text-decoration:none;display:inline-block}button:focus-visible,input:focus-visible,a:focus-visible{outline:3px solid #669e35}
+input{width:100%;min-width:0;background:white;box-shadow:inset 0 0 0 1px #ccdace}
+#state{color:#536b5b;margin:20px 0}article{background:white;border-radius:16px;padding:clamp(15px,4vw,36px);overflow-wrap:anywhere}
+h2{font-size:23px;margin:0 0 18px;line-height:1.22;letter-spacing:-.02em}h3{margin:22px 0 8px}p{margin:8px 0 16px}
+blockquote{background:#e8f7cf;padding:14px;margin:12px 0 24px;border-left:3px solid #5b942c;white-space:pre-line}
+#list button{display:block;width:100%;text-align:left;color:#153628;background:white;margin:8px 0;padding:16px}#list button:hover{background:#e1f4c9}
+[hidden]{display:none!important}strong{color:#1c613e}#again{background:none;color:#146242;padding-left:0}small{display:block;color:#567062;margin-top:24px}</style>
+</head><body><main><header>Инфоцентр <span id="role">X5 × МИФИ</span></header>
+<h1>База знаний</h1>
+<form hidden><input id="q" type="search" maxlength="150" aria-label="Поиск по документам" placeholder="Тема или номер X5-1129" required><button>Найти</button></form>
+<p id="state" role="status">Чтобы увидеть доступные вам документы, откройте «Базу знаний» в меню бота или нажмите «Открыть источник» под ответом.</p>
+<a id="link" href="https://t.me/infocentercasebot?start=docs">Открыть в Telegram ↗</a>
+<button id="again" hidden>← К результатам</button><div id="list"></div><article hidden></article>
+<small>Учебная база · Доступ зависит от вашей роли в Telegram.</small></main>
+<script>
+const $=s=>document.querySelector(s), state=$('#state'), role=$('#role'), list=$('#list'), paper=$('article'), form=$('form'), again=$('#again');
+const params=new URLSearchParams(location.hash.slice(1)),auth=params.get('tgWebAppData');
+const initial=Object.fromEntries(new URLSearchParams(location.search));
+let last='',seq=0;
+function add(parent,name,text){let e=document.createElement(name);e.textContent=text;parent.append(e);return e}
+function clear(){paper.hidden=true;paper.replaceChildren();list.replaceChildren();again.hidden=true}
+async function load(data){
+ const n=++seq;clear();state.textContent='Проверяем доступ…';
+ try{
+ let r=await fetch('https://personal.194-163-181-122.sslip.io/x5-docs-api',{method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',credentials:'omit',referrerPolicy:'no-referrer',body:JSON.stringify({...data,auth})});
+ if(n!==seq)return;
+ if(!r.ok){state.textContent=r.status===401?'Сессия истекла. Откройте документ заново из бота.':r.status===404?'Документ недоступен для этой роли или изменилась редакция.':'Не удалось проверить доступ. Попробуйте ещё раз.';return}
+ const d=await r.json();if(n!==seq)return;role.textContent=d.role;
+ state.textContent='Введите тему или номер документа.';
+ if(d.items){state.textContent=d.items.length?'Найдено документов в выдаче · '+d.items.length:'Совпадений нет. Попробуйте другое слово.';for(const item of d.items)add(list,'button',item.title).onclick=()=>load({source:item.source,slug:item.slug})}
+ if(d.text){
+ state.textContent='';paper.hidden=false;again.hidden=!last;
+ add(paper,'h2',d.title);
+ if(d.excerpt && d.excerpt!==d.text){add(paper,'strong','Фрагмент из ответа');add(paper,'blockquote',d.excerpt);add(paper,'strong','Текст документа')}
+ for(const line of d.text.split(/\n+/)){const txt=line.replace(/^#+\s*/,'').replace(/\*\*/g,'').trim();if(txt&&txt!==d.title)add(paper,/^#/.test(line)?'h3':'p',txt)}
+ window.scrollTo(0,0)}
+ }catch(e){if(n===seq)state.textContent='Нет связи с базой знаний. Попробуйте ещё раз.'}
+}
+if(auth){
+ $('#link').hidden=true;form.hidden=false;history.replaceState(null,'',location.pathname+location.search);
+ form.onsubmit=e=>{e.preventDefault();last=$('#q').value.trim();load({query:last})};
+ again.onclick=()=>load({query:last});
+ load(initial);
+ document.addEventListener('visibilitychange',()=>{if(document.hidden){seq++;clear();state.textContent='Вернитесь к поиску или откройте источник заново.'}else load(last?{query:last}:initial)});
+}
+</script></body></html>

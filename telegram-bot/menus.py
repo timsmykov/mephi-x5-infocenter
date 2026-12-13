@@ -108,7 +108,7 @@ ROLES = {
     ),
 }
 
-CHANGE_ROLE = ("Сменить роль", "roles")
+CHANGE_ROLE = ("Другие примеры", "roles")
 
 
 def role_picker(text=START):
@@ -141,7 +141,7 @@ def help_page():
 def reply_markup(rows):
     return {
         "inline_keyboard": [
-            [{"text": title, "callback_data": data} for title, data in row] for row in rows
+            [{"text": title, **(data if isinstance(data, dict) else {"callback_data": data})} for title, data in row] for row in rows
         ]
     }
 

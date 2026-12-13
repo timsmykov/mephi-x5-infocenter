@@ -69,7 +69,8 @@ class Attachment:
         if vision:
             command.append("--vision")
         with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              env={"PATH": os.defpath, "OMP_THREAD_LIMIT": "1", "LC_ALL": "C.UTF-8"},
+                              env={"PATH": os.defpath, "OMP_THREAD_LIMIT": "1", "RAYON_NUM_THREADS": "1",
+                                   "MALLOC_ARENA_MAX": "2", "LC_ALL": "C.UTF-8"},
                               start_new_session=True) as worker:
             try:
                 output, error = worker.communicate(content, timeout=15)

@@ -16,7 +16,7 @@ DEFAULT_EFFORT = "high"
 DEFAULT_BUDGET = 12_000
 NO_EVIDENCE = "В доступных материалах не нашёл подтверждённого ответа. Попробуйте уточнить вопрос."
 LOGGER = logging.getLogger(__name__)
-SHIFT = re.compile(r"пересмен|смен[аеуыой]|передач\w* касс", re.I)
+SHIFT = re.compile(r"пересмен|смен[аеуыой]|передач\w* касс|закры\w*\s+касс|касс\w*\s+закры", re.I)
 DISCREPANCY = re.compile(r"недостач|расхожд|не хватает|не сход|разниц\w* (?:в кассе|по кассе)", re.I)
 QUANTITY = re.compile(r"\d[\d ,.]*\s*(?:₽|руб|%|балл|бонус)|сколько (?:бонус|балл)", re.I)
 CASH_AMOUNT = re.compile(r"(?<![\d.,])(\d{1,7}(?:[ \u00a0\u202f]\d{3}){0,2}(?:[.,]\d{1,2})?)\s*(?:₽|руб)", re.I)
@@ -68,7 +68,7 @@ def from_environment():
     if source := os.environ.get("X5_GBRAIN_B01_SOURCE"):
         extra[source] = {role: os.environ[f"X5_GBRAIN_B01_{role.upper()}_TOKEN"] for role in ROLES}
     knowledge = KnowledgeBackend(
-        ReaderRegistry(registry_path),
+        ReaderRegistry(registry_path, os.getenv("X5_MODES_DB")),
         os.environ["X5_GBRAIN_URL"],
         os.environ["X5_GBRAIN_SOURCE"],
         {role: os.environ[f"X5_GBRAIN_{role.upper()}_TOKEN"] for role in ROLES},

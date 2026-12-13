@@ -38,6 +38,9 @@ def poll(api):
     info = identity(api)
     username = info["username"].casefold()
     interface = Interface(from_environment(), os.environ.get("X5_PREFERENCES_DB", ":memory:"))
+    if interface.backend and os.getenv("X5_DOCS_URL"):
+        from docs_api import start
+        start(interface.backend.knowledge, os.environ["TELEGRAM_BOT_TOKEN"])
     offset = 0
     ready = False
     while True:

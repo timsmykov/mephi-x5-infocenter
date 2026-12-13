@@ -7,7 +7,8 @@ from attachments import Attachment, AttachmentError, MAX_QUESTION, check_input
 from answer_format import AnswerDraft, parts, send_answer, send_timed
 from answer_models import ModelRequestError
 from dialog import DialogContext, DialogStore
-from knowledge_backend import KnowledgeError
+from knowledge_backend import KnowledgeError, ReaderRegistry
+from docs_api import DOCS_URL, LABELS, document_button
 from menus import (HOME_ACTIONS, ROLES, START, help_page, message_page, reply_markup, role_menu,
                    role_picker, topic_page)
 from source_reference import Citation, REFERENCE, excerpt_preview
@@ -59,6 +60,39 @@ class Interface:
             except RegistryError:
                 LOGGER.warning("Role registry unavailable while rendering Telegram response")
         return "buyer"
+
+    def manager(self, update):
+        if self.backend and isinstance(self.backend.knowledge.registry, ReaderRegistry):
+            try:
+                return self.backend.knowledge.registry.assigned(update) == "management"
+            except RegistryError:
+                return False
+        return False
+
+    def navigation(self, update, text, rows):
+        if self.manager(update):
+            name = LABELS[self.reader_role(update)]
+            rows = [[(f"Сменить роль · {name}", "simulate:menu")], *rows]
+        if DOCS_URL and self.backend:
+            rows = [*rows, [("База знаний", document_button())]]
+        return text, rows
+
+    def simulation(self, update, chat_id, role):
+        if not self.manager(update):
+            return "Переключать роли может только менеджер.", [[("Назад", "home")]]
+        registry = self.backend.knowledge.registry
+        if role != "menu":
+            if not registry.switch(update, role):
+                return "Роль недоступна.", [[("Назад", "home")]]
+            sender = registry.sender(update)
+            self.roles.pop(chat_id, None)
+            self.dialog.clear_pending((chat_id, sender))
+            self.photos = {k: v for k, v in self.photos.items() if k[:2] != (chat_id, sender)}
+        active = registry.resolve(update)
+        rows = [[(("✓ " if key == active else "") + label, "simulate:" + key)] for key, label in LABELS.items()]
+        return (f"Сейчас вы задаёте вопросы как {LABELS[active].lower()}.\\n"
+                "Роль меняет доступ к документам и ответам. Чтобы вернуться, выберите «Менеджер» или введите /role.",
+                rows + [[("В меню", "home")]])
 
     def settings_page(self, chat_id, role):
         streaming, sources = self.preferences_for(chat_id)
@@ -289,6 +323,15 @@ class Interface:
             ticket_id = self.support.offer(key, message_id, role, [q for q in ticket_questions if q] or
                                            ["Пользователь просит уточнить вопрос по вложению."])
             markup = reply_markup([[("Обратиться в поддержку", f"support:{ticket_id}")]])
+        if DOCS_URL and result.kind == "answer" and show_sources:
+            refs = list(dict.fromkeys(r for r in result.sources if isinstance(r, Citation)))
+            if refs:
+                markup = reply_markup([[(f"Открыть источник {i}" if len(refs) > 1 else "Открыть источник",
+                                         document_button(ref))] for i, ref in enumerate(refs, 1)])
+        if self.manager(update) and role != "management":
+            answer = f"Режим проверки · {LABELS[role]}\\n\\n" + answer
+            markup = markup or {"inline_keyboard": []}
+            markup["inline_keyboard"].append([{"text": "Сменить роль", "callback_data": "simulate:menu"}])
         sent = send_answer(api, chat_id, answer, visible_sources,
                            question_date=date, picture=picture, reply_markup=markup)
         if can_record and sent:
@@ -321,11 +364,16 @@ class Interface:
             if self.support and (ticket := re.fullmatch(r"support:([1-9][0-9]{0,17})", data)):
                 sender_id = callback.get("from", {}).get("id")
                 if type(sender_id) is int:
-                    notice = self.support.submit((chat_id, sender_id), int(ticket[1]))
+                    notice = self.support.submit((chat_id, sender_id), int(ticket[1]), self.reader_role(update))
                     api.call("sendMessage", {"chat_id": chat_id, "text": notice})
                 return
             role = self.reader_role(update) if data.startswith("settings") else "buyer"
-            text, rows = self.callback_page(data, chat_id, role=role)
+            if data.startswith("simulate:"):
+                text, rows = self.simulation(update, chat_id, data[9:])
+            else:
+                text, rows = self.callback_page(data, chat_id, role=role)
+                if data == "home" or data.startswith("settings"):
+                    text, rows = self.navigation(update, text, rows)
             if text == message.get("text") and reply_markup(rows) == message.get("reply_markup"):
                 return
             api.call(
@@ -369,9 +417,13 @@ class Interface:
             elif self.backend:
                 self.answer_question(api, update, message, text)
                 return
-        if text == "/settings":
+        if text == "/role":
+            answer, rows = self.simulation(update, chat_id, "menu")
+        elif text == "/settings":
             answer, rows = self.settings_page(chat_id, self.reader_role(update))
         else:
             answer, rows = message_page(text, self.roles.get(chat_id))
+        if text in ("/start", "/settings"):
+            answer, rows = self.navigation(update, answer, rows)
         send_timed(api, "sendMessage", {"chat_id": chat_id, "reply_markup": reply_markup(rows)}, message.get("date"),
                    lambda timing: {"text": answer + (f"\n\n{timing}" if timing else "")})
