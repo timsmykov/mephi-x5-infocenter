@@ -27,6 +27,198 @@ RATE_LIMIT_CUSHION = 0.01
 ALLOWED_UPDATES = ("message", "callback_query")
 
 
+class MemoryDatabase(str):
+    """Internal URI for one strictly in-memory, shared-cache SQLite store."""
+
+    def __new__(cls):
+        uri = f"file:x5-memory-{uuid4().hex}?mode=memory&cache=shared"
+        database = super().__new__(cls, uri)
+        database.lock = threading.RLock()
+        return database
+
+
+class BufferedCursor:
+    """Cursor-like result for reads completed while the shared lock is held."""
+
+    def __init__(self, rows, description, lastrowid=None):
+        self._rows = list(rows)
+        self._index = 0
+        self.description = description
+        self.lastrowid = lastrowid
+        self.rowcount = -1
+        self.arraysize = 1
+
+    def fetchone(self):
+        if self._index >= len(self._rows):
+            return None
+        row = self._rows[self._index]
+        self._index += 1
+        return row
+
+    def fetchmany(self, size=None):
+        size = self.arraysize if size is None else size
+        rows = self._rows[self._index:self._index + size]
+        self._index += len(rows)
+        return rows
+
+    def fetchall(self):
+        rows = self._rows[self._index:]
+        self._index = len(self._rows)
+        return rows
+
+    def __iter__(self):
+        while True:
+            row = self.fetchone()
+            if row is None:
+                return
+            yield row
+
+    def close(self):
+        self._rows = []
+        self._index = 0
+
+
+class LockedConnection(sqlite3.Connection):
+    """SQLite connection serialized by the shared lock of a memory database.
+
+    Shared-cache SQLite reports SQLITE_LOCKED instead of waiting on concurrent
+    table writes.  One re-entrant lock is therefore shared by all connections
+    of a memory store and is held for each transaction or read.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._sync_lock = None
+        self._tx_hold = False
+        self._with_holds = 0
+
+    def _holds(self):
+        return self._tx_hold or self._with_holds > 0
+
+    def _run(self, method, *args, **kwargs):
+        if self._holds():
+            return method(*args, **kwargs)
+        self._sync_lock.acquire()
+        keep = False
+        try:
+            result = method(*args, **kwargs)
+            if self.in_transaction:
+                self._tx_hold = True
+                keep = True
+            return result
+        finally:
+            if not keep:
+                self._sync_lock.release()
+
+    def execute(self, *args, **kwargs):
+        if self._holds():
+            cursor = super().execute(*args, **kwargs)
+            if cursor.description is None:
+                return cursor
+            rows = cursor.fetchall()
+            description = cursor.description
+            lastrowid = cursor.lastrowid
+            cursor.close()
+            return BufferedCursor(rows, description, lastrowid)
+        self._sync_lock.acquire()
+        keep = False
+        try:
+            cursor = super().execute(*args, **kwargs)
+            if cursor.description is None:
+                if self.in_transaction:
+                    self._tx_hold = True
+                    keep = True
+                return cursor
+            rows = cursor.fetchall()
+            description = cursor.description
+            lastrowid = cursor.lastrowid
+            cursor.close()
+            return BufferedCursor(rows, description, lastrowid)
+        finally:
+            if not keep:
+                self._sync_lock.release()
+
+    def executemany(self, *args, **kwargs):
+        return self._run(super().executemany, *args, **kwargs)
+
+    def executescript(self, *args, **kwargs):
+        return self._run(super().executescript, *args, **kwargs)
+
+    def commit(self):
+        if self._tx_hold:
+            try:
+                return super().commit()
+            finally:
+                self._tx_hold = False
+                self._sync_lock.release()
+        if self._with_holds:
+            return super().commit()
+        self._sync_lock.acquire()
+        try:
+            return super().commit()
+        finally:
+            self._sync_lock.release()
+
+    def rollback(self):
+        if self._tx_hold:
+            try:
+                return super().rollback()
+            finally:
+                self._tx_hold = False
+                self._sync_lock.release()
+        if self._with_holds:
+            return super().rollback()
+        self._sync_lock.acquire()
+        try:
+            return super().rollback()
+        finally:
+            self._sync_lock.release()
+
+    def close(self):
+        if self._tx_hold:
+            try:
+                return super().close()
+            finally:
+                self._tx_hold = False
+                self._sync_lock.release()
+        if self._with_holds:
+            return super().close()
+        self._sync_lock.acquire()
+        try:
+            return super().close()
+        finally:
+            self._sync_lock.release()
+
+    def __enter__(self):
+        self._sync_lock.acquire()
+        self._with_holds += 1
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        try:
+            return super().__exit__(exc_type, exc, traceback)
+        finally:
+            if self._tx_hold and not self.in_transaction:
+                self._tx_hold = False
+                self._sync_lock.release()
+            self._with_holds -= 1
+            self._sync_lock.release()
+
+
+def open_memory_database(database, *, cross_thread=False):
+    """Open a locked connection to an internal MemoryDatabase URI."""
+    if not isinstance(database, MemoryDatabase):
+        raise TypeError("Memory connection requires an internal MemoryDatabase.")
+    connection = sqlite3.connect(
+        str(database), uri=True, timeout=5.0,
+        check_same_thread=not cross_thread, factory=LockedConnection,
+    )
+    connection._sync_lock = database.lock
+    connection.execute("PRAGMA busy_timeout=5000")
+    connection.execute("PRAGMA temp_store=MEMORY")
+    return connection
+
+
 def chat_key(update):
     """Return the chat id used for FIFO ordering, or None if unavailable."""
     callback = update.get("callback_query")
@@ -55,10 +247,16 @@ class UpdateJournal:
     """
 
     def __init__(self, database_path):
-        if database_path in (None, "", ":memory:"):
-            self.database = f"file:chat_queue_{uuid4().hex}?mode=memory&cache=shared"
+        if isinstance(database_path, MemoryDatabase):
+            self.memory = database_path
+            self.database = str(database_path)
+            self.uri = True
+        elif database_path in (None, "", ":memory:"):
+            self.memory = MemoryDatabase()
+            self.database = str(self.memory)
             self.uri = True
         else:
+            self.memory = None
             self.database = database_path
             self.uri = False
         self.lock = threading.Lock()
@@ -75,8 +273,10 @@ class UpdateJournal:
         }
 
     def open(self, *, cross_thread=False):
+        if self.memory is not None:
+            return open_memory_database(self.memory, cross_thread=cross_thread)
         connection = sqlite3.connect(
-            self.database, uri=self.uri, timeout=5.0,
+            self.database, uri=False, timeout=5.0,
             check_same_thread=not cross_thread,
         )
         connection.execute("PRAGMA busy_timeout=5000")
@@ -149,12 +349,20 @@ class ChatQueue:
         self._startup_lock = threading.Lock()
         self._stop = threading.Event()
         self._threads = []
+        self._workers_finished = 0
         self._started = False
         self._workers_ready = 0
         self._fatal = None
         self._announced = False
 
-        self.journal = UpdateJournal(database_path)
+        if isinstance(database_path, MemoryDatabase):
+            self.memory = database_path
+        elif database_path in (None, "", ":memory:"):
+            self.memory = MemoryDatabase()
+        else:
+            self.memory = None
+        self.database_path = self.memory if self.memory is not None else database_path
+        self.journal = UpdateJournal(self.database_path)
         self._offset = self.journal.offset
         self._journal_completed = set(self.journal.completed)
         self._order = deque()
@@ -205,11 +413,20 @@ class ChatQueue:
         self.request_stop()
         deadline = monotonic() + timeout
         current = threading.current_thread()
-        for thread in self._threads:
+        for thread in list(self._threads):
             if thread is current:
                 continue
             thread.join(max(0.0, deadline - monotonic()))
         if not any(thread.is_alive() for thread in self._threads):
+            self.journal.close()
+
+    def _worker_finished(self):
+        close_journal = False
+        with self._condition:
+            self._workers_finished += 1
+            if self._stop.is_set() and self._workers_finished >= self.workers:
+                close_journal = True
+        if close_journal:
             self.journal.close()
 
     def close(self, timeout=5.0):
@@ -410,9 +627,10 @@ class ChatQueue:
             self.stop()
 
     def _worker_loop(self):
-        journal = self.journal.open()
+        journal = None
         interface = None
         try:
+            journal = self.journal.open()
             with self._startup_lock:
                 if self._stop.is_set():
                     return
@@ -427,10 +645,12 @@ class ChatQueue:
         finally:
             if interface is not None:
                 self._close_interface(interface)
-            try:
-                journal.close()
-            except sqlite3.Error:
-                pass
+            if journal is not None:
+                try:
+                    journal.close()
+                except sqlite3.Error:
+                    pass
+            self._worker_finished()
 
     def _serve(self, interface, journal):
         while True:

@@ -7,6 +7,7 @@ from time import monotonic, time
 from attachments import Attachment, AttachmentError, MAX_QUESTION, check_input
 from answer_format import AnswerDraft, parts, send_answer, send_timed
 from answer_models import ModelRequestError
+from chat_queue import MemoryDatabase, open_memory_database
 from dialog import DeliveryStore, DialogContext, DialogStore
 from knowledge_backend import KnowledgeError
 from menus import (HOME_ACTIONS, ROLES, START, help_page, message_page, reply_markup, role_menu,
@@ -36,7 +37,12 @@ class Interface:
         self.roles = {}
         self.photos = {}
         self.backend = backend
-        self.preferences = connect(preferences_path)
+        if isinstance(preferences_path, MemoryDatabase):
+            self.preferences = open_memory_database(preferences_path)
+        elif preferences_path in (None, "", ":memory:"):
+            self.preferences = open_memory_database(MemoryDatabase())
+        else:
+            self.preferences = connect(preferences_path)
         self.dialog = DialogStore(self.preferences)
         self.deliveries = DeliveryStore(self.preferences)
         self.support = Support(self.preferences, backend.models) if backend else None

@@ -1,3 +1,4 @@
+import os
 import sqlite3
 import threading
 import time
@@ -11,7 +12,7 @@ from unittest.mock import Mock, patch
 
 import bot as bot_module
 
-from chat_queue import CHAT_LIMIT, TOTAL_LIMIT, ChatQueue, chat_key
+from chat_queue import CHAT_LIMIT, TOTAL_LIMIT, ChatQueue, MemoryDatabase, chat_key
 from dialog import DialogContext
 from interface import Interface
 from question_backend import Answer
@@ -165,6 +166,114 @@ class BotPollTests(unittest.TestCase):
         self.assertEqual(kwargs["heartbeat"], bot_module.HEARTBEAT.touch)
         queue.run.assert_called_once_with()
         queue.stop.assert_called_once_with()
+
+    def test_bot_poll_default_and_explicit_memory_share_in_memory_store_and_isolate_runs(self):
+        test = self
+        backend = Mock()
+        backend.models.summarize_ticket.return_value = "Краткое описание"
+        runs = []
+        stopped = []
+
+        class FakeQueue:
+            def __init__(self, api, username, interface_factory, *, database_path, heartbeat):
+                self.api = api
+                self.username = username
+                self.interface_factory = interface_factory
+                self.database_path = database_path
+                self.heartbeat = heartbeat
+
+            def run(self):
+                index = len(runs)
+                state = {"path": self.database_path}
+                runs.append(state)
+                test.assertIsInstance(self.database_path, MemoryDatabase)
+                test.assertIn("mode=memory", str(self.database_path))
+                test.assertIn("cache=shared", str(self.database_path))
+                first = self.interface_factory()
+                second = self.interface_factory()
+                try:
+                    state["same_connection"] = first.preferences is second.preferences
+                    state["db_files"] = [
+                        row[2]
+                        for row in first.preferences.execute("PRAGMA database_list").fetchall()
+                    ] + [
+                        row[2]
+                        for row in second.preferences.execute("PRAGMA database_list").fetchall()
+                    ]
+                    if index == 0:
+                        first.callback_page("settings:streaming", 42)
+                        state["settings"] = second.preferences_for(42)
+                        context = DialogContext("buyer", ("вопрос",), "ответ", (), ())
+                        first.dialog.record((42, 42), 7, [8], context, pending=True)
+                        restored = second.dialog.context((42, 42), None)
+                        state["dialog"] = restored.answer if restored else None
+                        state["pending_row"] = second.preferences.execute(
+                            "SELECT pending FROM dialog_turns "
+                            "WHERE chat_id=42 AND sender_id=42 AND message_id=7",
+                        ).fetchone()
+                        ticket = first.support.offer((42, 42), 7, "buyer", ["Вопрос"])
+                        state["ticket"] = second.support.submit((42, 42), ticket)
+                        state["other_chat"] = (
+                            second.preferences_for(43),
+                            second.dialog.context((43, 43), None),
+                            second.support.submit((43, 43), ticket),
+                        )
+                    else:
+                        state["settings"] = second.preferences_for(42)
+                        state["dialog"] = second.dialog.context((42, 42), None)
+                        state["ticket"] = second.support.submit((42, 42), 1)
+                finally:
+                    first.preferences.close()
+                    second.preferences.close()
+                with test.assertRaises(sqlite3.ProgrammingError):
+                    first.preferences.execute("SELECT 1")
+
+            def stop(self):
+                stopped.append(self.database_path)
+
+        for configured in (None, ":memory:"):
+            runs.clear()
+            stopped.clear()
+            with patch.dict(os.environ, {}, clear=False):
+                if configured is None:
+                    os.environ.pop("X5_PREFERENCES_DB", None)
+                else:
+                    os.environ["X5_PREFERENCES_DB"] = configured
+                with (
+                    patch("tempfile.TemporaryDirectory", side_effect=AssertionError("disk store used")),
+                    patch.object(bot_module, "identity", return_value={"username": "X5Bot"}),
+                    patch.object(bot_module, "from_environment", return_value=backend),
+                    patch.object(bot_module, "ChatQueue", FakeQueue),
+                ):
+                    bot_module.poll(Mock())
+                    bot_module.poll(Mock())
+
+            first, second = runs
+            self.assertIsInstance(first["path"], MemoryDatabase)
+            self.assertIsInstance(second["path"], MemoryDatabase)
+            self.assertNotEqual(str(first["path"]), str(second["path"]))
+            self.assertFalse(first["same_connection"])
+            self.assertEqual(first["db_files"], ["", ""])
+            self.assertEqual(first["settings"], (False, True))
+            self.assertEqual(first["dialog"], "ответ")
+            self.assertEqual(first["pending_row"], (1,))
+            self.assertIn("принято", first["ticket"])
+            self.assertIn("Краткое описание", first["ticket"])
+            self.assertEqual(first["other_chat"], ((True, True), None, "Обращение недоступно."))
+            self.assertEqual(second["settings"], (True, True))
+            self.assertIsNone(second["dialog"])
+            self.assertEqual(second["ticket"], "Обращение недоступно.")
+            self.assertIn(first["path"], stopped)
+            self.assertIn(second["path"], stopped)
+
+    def test_bot_poll_keeps_configured_file_mode(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "preferences.sqlite3"
+            path.write_bytes(b"existing")
+            with patch.dict(os.environ, {"X5_PREFERENCES_DB": str(path)}):
+                with bot_module.preferences_database() as configured:
+                    self.assertEqual(configured, str(path))
+            self.assertTrue(path.exists())
 
 
 class UncertainApi(SilentApi):
@@ -722,6 +831,255 @@ class ChatQueueTests(unittest.TestCase):
         notices = [fields for method, fields in api.calls if method == "sendMessage"]
         self.assertEqual(len(notices), 1)
         self.assertIn("Не удалось обработать", notices[0]["text"])
+
+    def test_memory_preferences_are_shared_by_workers_keep_fifo_and_close(self):
+        backend = Mock()
+        backend.models.summarize_ticket.return_value = "Краткое описание"
+        api = CallbackApi()
+        with patch.dict(os.environ, {"X5_PREFERENCES_DB": ":memory:"}):
+            with bot_module.preferences_database() as path:
+                self.assertIsInstance(path, MemoryDatabase)
+                queue = ChatQueue(
+                    api, "bot", bot_module.interface_factory(backend, path), database_path=path,
+                    workers=2, poll_pause=0.001, retry_pause=0.01, poll_backoff=0.01,
+                )
+                try:
+                    queue.start()
+                    self.assertTrue(queue.submit(callback_update(1, 42, "settings:streaming")))
+                    self.assertTrue(queue.submit(callback_update(2, 42, "settings:streaming")))
+                    self.assertTrue(queue.wait_idle(3))
+                    self.assertEqual(queue.offset, 3)
+                    edits = [fields for method, fields in api.calls if method == "editMessageText"]
+                    self.assertEqual([fields["message_id"] for fields in edits], [501, 502])
+                    labels = [
+                        [button["text"] for row in fields["reply_markup"]["inline_keyboard"] for button in row]
+                        for fields in edits
+                    ]
+                    self.assertIn("Показ по мере набора: выкл", labels[0][0])
+                    self.assertIn("Показ по мере набора: вкл", labels[1][0])
+                    reopened = Interface(backend, path)
+                    try:
+                        db_files = [
+                            row[2]
+                            for row in reopened.preferences.execute("PRAGMA database_list").fetchall()
+                        ]
+                        self.assertTrue(all(value == "" for value in db_files))
+                        self.assertEqual(
+                            reopened.preferences.execute(
+                                "SELECT streaming, sources FROM preferences WHERE chat_id=42",
+                            ).fetchone(),
+                            (1, 1),
+                        )
+                    finally:
+                        reopened.preferences.close()
+                finally:
+                    queue.stop()
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    queue.journal.connection.execute("SELECT 1")
+                with closing(sqlite3.connect(str(path), uri=True)) as fresh:
+                    self.assertEqual(
+                        fresh.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall(),
+                        [],
+                    )
+
+    def test_memory_store_passes_settings_dialog_pending_and_tickets_between_workers(self):
+        backend = Mock()
+        backend.models.summarize_ticket.return_value = "Краткое описание"
+        shared = {"written": threading.Event(), "release": threading.Event()}
+        guard = threading.Lock()
+        factory_threads = []
+        connection_ids = []
+        with patch.dict(os.environ, {"X5_PREFERENCES_DB": ":memory:"}):
+            with bot_module.preferences_database() as path:
+                base_factory = bot_module.interface_factory(backend, path)
+
+                def factory():
+                    interface = base_factory()
+                    with guard:
+                        factory_threads.append(threading.get_ident())
+                        connection_ids.append(id(interface.preferences))
+
+                    def handle(api, username, update):
+                        update_id = update["update_id"]
+                        if update_id == 20:
+                            shared["writer_thread"] = threading.get_ident()
+                            interface.callback_page("settings:streaming", 43)
+                            interface.dialog.record(
+                                (43, 43), 7, [8],
+                                DialogContext("buyer", ("вопрос",), "ответ", (), ()),
+                                pending=True,
+                            )
+                            shared["ticket"] = interface.support.offer(
+                                (43, 43), 7, "buyer", ["Вопрос"],
+                            )
+                            shared["written"].set()
+                            shared["release"].wait(5)
+                        elif update_id == 21:
+                            shared["written"].wait(5)
+                            shared["reader_thread"] = threading.get_ident()
+                            context = interface.dialog.context((43, 43), None)
+                            shared["settings"] = interface.preferences_for(43)
+                            shared["dialog"] = context.answer if context else None
+                            shared["pending"] = interface.preferences.execute(
+                                "SELECT pending FROM dialog_turns "
+                                "WHERE chat_id=43 AND sender_id=43 AND message_id=7",
+                            ).fetchone()
+                            shared["ticket_result"] = interface.support.submit(
+                                (43, 43), shared["ticket"],
+                            )
+                            shared["other_chat"] = (
+                                interface.preferences_for(44),
+                                interface.dialog.context((44, 44), None),
+                                interface.support.submit((44, 44), shared["ticket"]),
+                            )
+                            shared["release"].set()
+                        else:
+                            raise AssertionError(update_id)
+
+                    interface.handle = handle
+                    return interface
+
+                queue = ChatQueue(
+                    SilentApi(), "bot", factory, database_path=path, workers=2,
+                    poll_pause=0.001, retry_pause=0.01, poll_backoff=0.01,
+                )
+                self.addCleanup(shared["release"].set)
+                queue.start()
+                try:
+                    self.assertTrue(queue.submit(message_update(20, 43)))
+                    self.assertTrue(shared["written"].wait(3))
+                    self.assertTrue(queue.submit(message_update(21, 44)))
+                    self.assertTrue(shared["release"].wait(5))
+                    self.assertTrue(queue.wait_idle(3))
+                finally:
+                    shared["release"].set()
+                    queue.stop()
+                self.assertNotEqual(shared["writer_thread"], shared["reader_thread"])
+                self.assertEqual(len(set(factory_threads)), 2)
+                self.assertEqual(len(set(connection_ids)), 2)
+                self.assertEqual(shared["settings"], (False, True))
+                self.assertEqual(shared["dialog"], "ответ")
+                self.assertEqual(shared["pending"], (1,))
+                self.assertIn("принято", shared["ticket_result"])
+                self.assertIn("Краткое описание", shared["ticket_result"])
+                self.assertEqual(shared["other_chat"], ((True, True), None, "Обращение недоступно."))
+
+    def test_memory_connections_serialize_concurrent_writes_without_locked_errors(self):
+        backend = Mock()
+        backend.models.summarize_ticket.return_value = "Краткое описание"
+        errors = []
+        guard = threading.Lock()
+        with patch.dict(os.environ, {"X5_PREFERENCES_DB": ":memory:"}):
+            with bot_module.preferences_database() as path:
+                observer = Interface(None, path)
+                self.addCleanup(observer.preferences.close)
+
+                def writer(worker):
+                    interface = None
+                    try:
+                        interface = Interface(backend, path)
+                        chat = 1000 + worker
+                        for number in range(31):
+                            interface.callback_page("settings:streaming", chat)
+                            interface.dialog.record(
+                                (chat, chat), number + 1, [number + 1001],
+                                DialogContext("buyer", ("вопрос",), "ответ", (), ()),
+                                pending=False,
+                            )
+                            interface.support.offer((chat, chat), number + 1, "buyer", ["Вопрос"])
+                    except Exception as error:
+                        with guard:
+                            errors.append((worker, type(error).__name__, str(error)))
+                    finally:
+                        if interface is not None:
+                            interface.preferences.close()
+
+                threads = [threading.Thread(target=writer, args=(index,)) for index in range(4)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(10)
+                self.assertFalse(any(thread.is_alive() for thread in threads))
+                self.assertEqual(errors, [])
+                self.assertTrue(all(
+                    row[2] == ""
+                    for row in observer.preferences.execute("PRAGMA database_list").fetchall()
+                ))
+                self.assertEqual(
+                    observer.preferences.execute("SELECT COUNT(*) FROM preferences").fetchone(), (4,),
+                )
+                self.assertEqual(
+                    observer.preferences.execute("SELECT DISTINCT streaming FROM preferences").fetchall(),
+                    [(0,)],
+                )
+                self.assertEqual(
+                    observer.preferences.execute("SELECT COUNT(*) FROM dialog_turns").fetchone(),
+                    (4 * 31 * 2,),
+                )
+                self.assertEqual(
+                    observer.preferences.execute("SELECT COUNT(*) FROM support_tickets").fetchone(),
+                    (4 * 31,),
+                )
+
+    def test_stop_timeout_keeps_memory_store_until_active_handler_exits_then_closes(self):
+        backend = Mock()
+        started = threading.Event()
+        release = threading.Event()
+        with patch.dict(os.environ, {"X5_PREFERENCES_DB": ":memory:"}):
+            with bot_module.preferences_database() as path:
+                base_factory = bot_module.interface_factory(backend, path)
+
+                def factory():
+                    interface = base_factory()
+
+                    def handle(api, username, update):
+                        interface.callback_page("settings:streaming", 42)
+                        started.set()
+                        release.wait(10)
+
+                    interface.handle = handle
+                    return interface
+
+                queue = ChatQueue(
+                    SilentApi(), "bot", factory, database_path=path, workers=2,
+                    poll_pause=0.001, retry_pause=0.01, poll_backoff=0.01,
+                )
+                self.addCleanup(release.set)
+                queue.start()
+                try:
+                    self.assertTrue(queue.submit(message_update(1, 42)))
+                    self.assertTrue(started.wait(3))
+                    before = time.monotonic()
+                    queue.stop(timeout=0.05)
+                    self.assertLess(time.monotonic() - before, 1.0)
+                    self.assertTrue(any(thread.is_alive() for thread in queue._threads))
+                    self.assertEqual(
+                        queue.journal.connection.execute(
+                            "SELECT next_offset FROM poll_state WHERE singleton=1",
+                        ).fetchone(),
+                        (0,),
+                    )
+                    with closing(sqlite3.connect(str(path), uri=True)) as probe:
+                        self.assertEqual(
+                            probe.execute(
+                                "SELECT streaming, sources FROM preferences WHERE chat_id=42",
+                            ).fetchone(),
+                            (0, 1),
+                        )
+                        self.assertTrue(all(
+                            row[2] == "" for row in probe.execute("PRAGMA database_list").fetchall()
+                        ))
+                finally:
+                    release.set()
+                    queue.stop()
+                self.assertFalse(any(thread.is_alive() for thread in queue._threads))
+                with self.assertRaises(sqlite3.ProgrammingError):
+                    queue.journal.connection.execute("SELECT 1")
+                with closing(sqlite3.connect(str(path), uri=True)) as fresh:
+                    self.assertEqual(
+                        fresh.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall(),
+                        [],
+                    )
 
     def test_poll_level_rate_limit_recovers_in_run_loop(self):
         probe = Probe()

@@ -1,8 +1,9 @@
 import os
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
-from chat_queue import ChatQueue
+from chat_queue import ChatQueue, MemoryDatabase
 from interface import Interface
 from question_backend import from_environment
 from telegram_api import ApiError, Telegram
@@ -34,22 +35,36 @@ def identity(api):
     return info
 
 
+@contextmanager
+def preferences_database():
+    """Yield the configured file or one strictly in-memory store per poll."""
+    configured = os.environ.get("X5_PREFERENCES_DB")
+    if configured and configured != ":memory:":
+        yield configured
+        return
+    yield MemoryDatabase()
+
+
+def interface_factory(backend, preferences_path):
+    return lambda: Interface(backend, preferences_path)
+
+
 def poll(api):
     info = identity(api)
     username = info["username"].casefold()
     backend = from_environment()
-    preferences_path = os.environ.get("X5_PREFERENCES_DB", ":memory:")
-    queue = ChatQueue(
-        api,
-        username,
-        lambda: Interface(backend, preferences_path),
-        database_path=preferences_path,
-        heartbeat=HEARTBEAT.touch,
-    )
-    try:
-        queue.run()
-    finally:
-        queue.stop()
+    with preferences_database() as preferences_path:
+        queue = ChatQueue(
+            api,
+            username,
+            interface_factory(backend, preferences_path),
+            database_path=preferences_path,
+            heartbeat=HEARTBEAT.touch,
+        )
+        try:
+            queue.run()
+        finally:
+            queue.stop()
 
 
 def configure(api, upload_avatar):
