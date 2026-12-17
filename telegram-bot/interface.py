@@ -1,17 +1,19 @@
 import logging
+from math import ceil
 import re
 from sqlite3 import Error as RegistryError, connect
-from time import monotonic
+from time import monotonic, time
 
 from attachments import Attachment, AttachmentError, MAX_QUESTION, check_input
 from answer_format import AnswerDraft, parts, send_answer, send_timed
 from answer_models import ModelRequestError
-from dialog import DialogContext, DialogStore
+from dialog import DeliveryStore, DialogContext, DialogStore
 from knowledge_backend import KnowledgeError
 from menus import (HOME_ACTIONS, ROLES, START, help_page, message_page, reply_markup, role_menu,
                    role_picker, topic_page)
 from source_reference import Citation, REFERENCE, excerpt_preview
 from support import Support
+from telegram_api import ApiError
 
 LOGGER = logging.getLogger(__name__)
 SOURCE_ROLES = ("staff", "management")
@@ -36,6 +38,7 @@ class Interface:
         self.backend = backend
         self.preferences = connect(preferences_path)
         self.dialog = DialogStore(self.preferences)
+        self.deliveries = DeliveryStore(self.preferences)
         self.support = Support(self.preferences, backend.models) if backend else None
         with self.preferences:
             self.preferences.execute("""
@@ -222,14 +225,72 @@ class Interface:
         prefix = "На фото вижу: " + content + "\n\n" if vision else "По тексту вложения\n\n"
         return attachment.caption + FILE_MARKER + content, prefix
 
+    def cached_delivery_allowed(self, update, state):
+        if not self.backend:
+            return False
+        try:
+            role = self.backend.knowledge.registry.resolve(update)
+        except RegistryError:
+            return False
+        if role != state.role:
+            return False
+        for ref in state.payload.get("access_sources", []):
+            try:
+                page = self.backend.knowledge.open_chunk(update, ref[0], ref[1], ref[2])
+            except (KnowledgeError, RegistryError):
+                return False
+            if not page:
+                return False
+        return True
+
+    def finish_delivery(self, state):
+        data = state.payload["dialog"]
+        sent = state.ids()
+        if sent:
+            context = DialogContext(
+                data["role"], tuple(data["questions"]), data["answer"], tuple(data["choices"]),
+                tuple(Citation(*ref) for ref in data["sources"]),
+            )
+            self.dialog.record(state.key[:2], state.key[2], sent, context, pending=data["pending"])
+        state.delete()
+
     def answer_question(self, api, update, message, text, *, vision=None):
         chat_id = message["chat"]["id"]
         sender_id = message.get("from", {}).get("id")
         message_id = message.get("message_id")
         key = (chat_id, sender_id)
         can_record = type(sender_id) is int and type(message_id) is int
-        if can_record and not vision and self.dialog.already_answered(key, message_id):
-            return
+        if can_record and not vision:
+            if self.dialog.already_answered(key, message_id):
+                return
+            state = self.deliveries.load(key, message_id)
+            if state is not None:
+                if state.interrupted() or state.status == "unknown":
+                    return
+                now = time()
+                if state.retry_at > now:
+                    raise ApiError("sendRichMessage", 429, max(1, ceil(state.retry_at - now)))
+                if not self.cached_delivery_allowed(update, state):
+                    state.unknown()
+                    return
+                else:
+                    spec = state.payload.get("picture")
+                    picture = None
+                    if spec is not None:
+                        refs = tuple(Citation(*ref) for ref in spec["sources"])
+                        picture = self.picture_for(update, spec["question"], refs,
+                                                   disclose_source=spec["disclose_source"])
+                        if picture is None:
+                            state.unknown()
+                            return
+                    if state is not None:
+                        send_answer(api, chat_id, state.payload["text"], state.payload["sources"],
+                                    question_date=state.payload.get("question_date"),
+                                    picture=picture, reply_markup=state.payload.get("reply_markup"),
+                                    delivery=state)
+                        if state.done:
+                            self.finish_delivery(state)
+                        return
 
         reply_id = message.get("reply_to_message", {}).get("message_id")
         context = self.dialog.context(key, reply_id) if can_record else None
@@ -289,8 +350,34 @@ class Interface:
             ticket_id = self.support.offer(key, message_id, role, [q for q in ticket_questions if q] or
                                            ["Пользователь просит уточнить вопрос по вложению."])
             markup = reply_markup([[("Обратиться в поддержку", f"support:{ticket_id}")]])
+        state = None
+        if can_record and not transient:
+            refs = [(r.source_id, r.slug, r.chunk_id, r.title)
+                    for r in result.sources if isinstance(r, Citation)]
+            context_refs = [(r.source_id, r.slug, r.chunk_id, r.title)
+                            for r in (context.sources if context else ()) if isinstance(r, Citation)]
+            access_refs = list(dict.fromkeys((*refs, *context_refs)))
+            payload = {
+                "text": answer,
+                "sources": list(dict.fromkeys(
+                    source.title if isinstance(source, Citation) else source for source in visible_sources)),
+                "question_date": date if type(date) is int else None,
+                "reply_markup": markup,
+                "picture": ({"question": text.partition(FILE_MARKER)[0],
+                             "sources": refs, "disclose_source": disclose_source}
+                            if picture is not None else None),
+                "access_sources": access_refs,
+                "dialog": {"role": role, "questions": list(questions), "answer": result.text[:3000],
+                           "choices": list(result.choices), "sources": refs,
+                           "pending": result.kind == "clarify"},
+            }
+            state = self.deliveries.prepare(key, message_id, role, payload)
         sent = send_answer(api, chat_id, answer, visible_sources,
-                           question_date=date, picture=picture, reply_markup=markup)
+                           question_date=date, picture=picture, reply_markup=markup, delivery=state)
+        if state is not None:
+            if state.done:
+                self.finish_delivery(state)
+            return
         if can_record and sent:
             self.dialog.record(
                 key, message_id, sent,

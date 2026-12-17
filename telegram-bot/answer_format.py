@@ -221,7 +221,9 @@ def send_timed(api, method, fields, question_date, render, *, uploads=None):
     return sent
 
 
-def send_answer(api, chat_id, text, sources, *, question_date=None, picture=None, reply_markup=None):
+
+def send_answer(api, chat_id, text, sources, *, question_date=None, picture=None, reply_markup=None,
+                delivery=None):
     labels = dict.fromkeys(source.title if isinstance(source, Citation) else source for source in sources)
     footer = "Источники · " + " · ".join(labels) if labels else ""
     footer_html = escape(footer)
@@ -231,13 +233,92 @@ def send_answer(api, chat_id, text, sources, *, question_date=None, picture=None
     if footer_units + timing_units + len(body[-1].encode("utf-16-le")) // 2 > RICH_PART_CHARS:
         body.append("")
 
-    delivered = []
+    delivered = list(delivery.ids()) if delivery is not None else []
 
     def remember(message):
         if isinstance(message, dict) and type(message.get("message_id")) is int:
             delivered.append(message["message_id"])
+            return message["message_id"]
+        return None
 
+    def rejected(exc, known=False):
+        if delivery is not None:
+            if known:
+                delivery.rate_limited(exc.retry_after)
+            else:
+                delivery.unknown()
+        raise exc
+
+    def send_fallback(part, fields, foot, sent_at, media, uploads):
+        if media and (delivery is None or not delivery.photo_done):
+            if delivery is not None:
+                delivery.begin("photo")
+            skipped = False
+            try:
+                message = api.call("sendPhoto", {"chat_id": chat_id, "photo": "attach://snapshot",
+                                                "caption": "Снимок фрагмента из базы знаний"},
+                                   uploads=uploads)
+            except ApiError as photo_error:
+                if photo_error.code == 429:
+                    rejected(photo_error, known=True)
+                if photo_error.code not in (400, 403, 404):
+                    rejected(photo_error)
+                message = None
+                skipped = True
+            message_id = remember(message) if not skipped else None
+            if delivery is not None:
+                if not skipped and message_id is None:
+                    delivery.unknown()
+                    return False
+                delivery.photo_confirmed(message_id)
+        cleaned = render_body(part, rich=False)
+        plain = "\n\n".join(filter(None, (cleaned, foot)))
+        fallback_parts = list(parts(plain, TEXT_PART_UNITS - timing_units))
+        blocks = fallback_parts[:-1]
+        start = delivery.plain_done if delivery is not None and delivery.route == "fallback" else 0
+        for block_index in range(start, len(blocks)):
+            if delivery is not None:
+                delivery.begin("plain", block_index)
+            try:
+                message = api.call("sendMessage", {"chat_id": chat_id, "text": blocks[block_index]})
+            except ApiError as exc:
+                if exc.code == 429:
+                    rejected(exc, known=True)
+                rejected(exc)
+            message_id = remember(message)
+            if delivery is not None:
+                if message_id is None:
+                    delivery.unknown()
+                    return False
+                delivery.plain_confirmed(message_id, block_index + 1)
+        if fallback_parts or sent_at:
+            if delivery is not None:
+                delivery.begin("plain_tail")
+            tail = fallback_parts[-1] if fallback_parts else ""
+            try:
+                message = send_timed(api, "sendMessage", fields, sent_at,
+                                     lambda timing: {"text": "\n\n".join(filter(None, (tail, timing)))})
+            except ApiError as exc:
+                if exc.code == 429:
+                    rejected(exc, known=True)
+                rejected(exc)
+            message_id = remember(message)
+            if delivery is not None:
+                if message_id is None:
+                    delivery.unknown()
+                    return False
+                delivery.finish(message_id)
+        elif delivery is not None:
+            delivery.finish()
+        return True
+
+    start_index = len(delivery.parts) if delivery is not None else 0
     for index, part in enumerate(body):
+        if delivery is not None and index < start_index:
+            continue
+        if delivery is not None and delivery.inflight is not None:
+            delivery.unknown()
+            return delivered
         last = index == len(body) - 1
         foot = footer if last else ""
         sent_at = question_date if last else None
@@ -260,25 +341,32 @@ def send_answer(api, chat_id, text, sources, *, question_date=None, picture=None
                 message["media"] = [{"id": "source", "media": {"type": "photo", "media": "attach://snapshot"}}]
             return {"rich_message": message}
 
+        if delivery is not None and delivery.route == "fallback":
+            if not send_fallback(part, fields, foot, sent_at, media, uploads):
+                return delivered
+            continue
+
+        if delivery is not None:
+            delivery.begin("rich")
         try:
-            remember(send_timed(api, "sendRichMessage", fields, sent_at, rich_payload, uploads=uploads))
+            message = send_timed(api, "sendRichMessage", fields, sent_at, rich_payload, uploads=uploads)
         except ApiError as exc:
+            if exc.code == 429:
+                rejected(exc, known=True)
             if exc.code not in (400, 404):
-                raise
-            if media:
-                try:
-                    remember(api.call("sendPhoto", {"chat_id": chat_id, "photo": "attach://snapshot",
-                                                    "caption": "Снимок фрагмента из базы знаний"}, uploads=uploads))
-                except ApiError as photo_error:
-                    if photo_error.code not in (400, 403, 404):
-                        raise
-            cleaned = render_body(part, rich=False)
-            plain = "\n\n".join(filter(None, (cleaned, foot)))
-            fallback_parts = list(parts(plain, TEXT_PART_UNITS - timing_units))
-            for block in fallback_parts[:-1]:
-                remember(api.call("sendMessage", {"chat_id": chat_id, "text": block}))
-            if fallback_parts or sent_at:
-                tail = fallback_parts[-1] if fallback_parts else ""
-                remember(send_timed(api, "sendMessage", fields, sent_at,
-                                    lambda timing: {"text": "\n\n".join(filter(None, (tail, timing)))}))
+                rejected(exc)
+            if delivery is not None:
+                delivery.fallback()
+            if not send_fallback(part, fields, foot, sent_at, media, uploads):
+                return delivered
+            continue
+        message_id = remember(message)
+        if delivery is not None:
+            if message_id is None:
+                delivery.unknown()
+                return delivered
+            delivery.finish(message_id)
+
+    if delivery is not None:
+        delivery.done = True
     return delivered
