@@ -16,6 +16,20 @@ class DialogContext:
     transient: bool = False
 
 
+TRANSCRIPT_TTL = 900
+
+
+@dataclass
+class TranscriptProgress:
+    """In-memory progress of a multi-part OCR reply; the text never reaches SQLite."""
+    parts: tuple
+    confirmed: int = 0
+    message_ids: tuple = ()
+    inflight: int | None = None
+    retry_at: float = 0.0
+    expired: bool = False
+
+
 class DialogStore:
     def __init__(self, database):
         self.database = database
@@ -66,11 +80,23 @@ class DialogStore:
 
     def expire_files(self):
         now = monotonic()
-        while self.files:
-            first = next(iter(self.files))
-            if len(self.files) <= 256 and self.files[first][0] > now:
-                break
-            del self.files[first]
+        for item in list(self.files):
+            if len(self.files) > 256:
+                self.files.pop(item, None)
+                continue
+            expiry, context, _pending = self.files[item]
+            if expiry > now:
+                continue
+            if isinstance(context, TranscriptProgress) and not context.expired:
+                # Keep only delivery metadata after the TTL: the OCR text must not
+                # survive, but retry_at still gates the next attempt and the
+                # interruption notice needs the confirmed message ids.
+                self.files[item] = (float("inf"), TranscriptProgress(
+                    parts=(), confirmed=context.confirmed, message_ids=context.message_ids,
+                    inflight=None, retry_at=context.retry_at, expired=True,
+                ), False)
+                continue
+            self.files.pop(item, None)
 
     def clear_pending(self, key):
         with self.database:
@@ -101,8 +127,35 @@ class DialogStore:
                 *((*key, message_id, data, 0) for message_id in sent_ids),
             ])
 
+    def transcript(self, key, message_id):
+        """Return in-memory OCR delivery progress; it is shared through the worker snapshot."""
+        self.expire_files()
+        entry = self.files.get((key, ("transcript", message_id)))
+        return entry[1] if entry else None
+
+    def save_transcript(self, key, message_id, progress):
+        self.files[(key, ("transcript", message_id))] = (
+            monotonic() + TRANSCRIPT_TTL, progress, False,
+        )
+        self.expire_files()
+
+    def clear_transcript(self, key, message_id):
+        self.files.pop((key, ("transcript", message_id)), None)
+
+    def mark_transient(self, key, message_id, sent_ids=()):
+        """Remember a completed transient reply without keeping its text."""
+        expiry = monotonic() + TRANSCRIPT_TTL
+        self.clear_transcript(key, message_id)
+        self.files[(key, message_id)] = (expiry, None, False)
+        for sent_id in sent_ids:
+            if type(sent_id) is int:
+                self.files[(key, sent_id)] = (expiry, None, False)
+        self.expire_files()
+
 
 DELIVERY_TTL = 900
+DELIVERY_CLEANUP_LIMIT = 32
+DELIVERY_TOMBSTONE_TTL = 24 * 60 * 60
 
 
 class DeliveryStore:
@@ -127,6 +180,15 @@ class DeliveryStore:
                 )
             """)
 
+    @staticmethod
+    def _partial(progress):
+        """Whether some part could already be visible to the user."""
+        return bool(
+            progress.get("parts") or progress.get("part_ids")
+            or progress.get("photo_done") or progress.get("plain_done")
+            or progress.get("inflight") is not None
+        )
+
     def load(self, key, message_id):
         triplet = (*key, message_id)
         now = time()
@@ -137,22 +199,33 @@ class DeliveryStore:
         if row is None:
             return None
         role, payload, progress, status, retry_at, expires_at = row
+        progress = json.loads(progress)
         if expires_at <= now:
             if status == "retry" and retry_at > now:
                 # The cache lifetime is absolute: drop the text, but keep the
-                # retry gate so an early replay cannot regenerate and resend.
+                # retry gate and delivery progress so an early replay cannot
+                # regenerate or later resend an already accepted part.
                 with self.database:
                     self.database.execute(
-                        "UPDATE delivery_cache SET payload='{}', progress='{}' "
+                        "UPDATE delivery_cache SET payload='{}' "
                         "WHERE chat_id=? AND sender_id=? AND message_id=?", triplet,
                     )
-                return DeliveryState(self, triplet, role, {}, {}, status, retry_at, expires_at)
+                return DeliveryState(self, triplet, role, {}, progress, status, retry_at, expires_at)
+            if status == "unknown" or self._partial(progress):
+                # Expired text cannot be resumed and regenerating would duplicate
+                # the parts that are already in the chat. Surface an interruption.
+                with self.database:
+                    self.database.execute(
+                        "UPDATE delivery_cache SET payload='{}' "
+                        "WHERE chat_id=? AND sender_id=? AND message_id=?", triplet,
+                    )
+                return DeliveryState(self, triplet, role, {}, progress, "expired", retry_at, expires_at)
             with self.database:
                 self.database.execute(
                     "DELETE FROM delivery_cache WHERE chat_id=? AND sender_id=? AND message_id=?", triplet,
                 )
             return None
-        return DeliveryState(self, triplet, role, json.loads(payload), json.loads(progress),
+        return DeliveryState(self, triplet, role, json.loads(payload), progress,
                              status, retry_at, expires_at)
 
     def prepare(self, key, message_id, role, payload):
@@ -162,8 +235,35 @@ class DeliveryStore:
                     "part_ids": [], "inflight": None}
         with self.database:
             now = time()
-            self.database.execute("DELETE FROM delivery_cache WHERE expires_at <= ? AND retry_at <= ?", (now, now))
-            self.database.execute("UPDATE delivery_cache SET payload='{}', progress='{}' WHERE expires_at <= ?", (now,))
+            cutoff = now - DELIVERY_TOMBSTONE_TTL
+            # Expired text must not stay on disk, but the metadata (retry gate,
+            # confirmed parts, message ids) is kept so a replay cannot duplicate a
+            # first part. Only rows that still hold text are touched, in a batch.
+            stale = self.database.execute(
+                "SELECT chat_id, sender_id, message_id FROM delivery_cache "
+                "WHERE expires_at <= ? AND payload != '{}' "
+                "ORDER BY expires_at LIMIT ?", (now, DELIVERY_CLEANUP_LIMIT),
+            ).fetchall()
+            if stale:
+                self.database.executemany(
+                    "UPDATE delivery_cache SET payload='{}' "
+                    "WHERE chat_id=? AND sender_id=? AND message_id=? AND payload != '{}'",
+                    stale,
+                )
+            # Tombstones (unknown/partial and retry gates) are removable only after
+            # the Telegram retry window, in bounded batches, so the cache cannot
+            # grow forever without losing replay protection right at retry_at.
+            expired = self.database.execute(
+                "SELECT chat_id, sender_id, message_id FROM delivery_cache "
+                "WHERE (CASE WHEN status = 'retry' AND retry_at > expires_at "
+                "THEN retry_at ELSE expires_at END) <= ? "
+                "ORDER BY expires_at LIMIT ?", (cutoff, DELIVERY_CLEANUP_LIMIT),
+            ).fetchall()
+            if expired:
+                self.database.executemany(
+                    "DELETE FROM delivery_cache WHERE chat_id=? AND sender_id=? AND message_id=?",
+                    expired,
+                )
             self.database.execute("""
                 INSERT INTO delivery_cache
                     (chat_id, sender_id, message_id, role, payload, progress, status, retry_at, expires_at)
@@ -193,12 +293,13 @@ class DeliveryState:
         self.status = status
         self.retry_at = retry_at
         self.expires_at = expires_at
+        self.registry_retries = int(progress.get("registry_retries", 0))
         self.done = False
 
     def _save(self):
         progress = {"parts": self.parts, "route": self.route, "photo_done": self.photo_done,
                     "plain_done": self.plain_done, "part_ids": self.part_ids,
-                    "inflight": self.inflight}
+                    "inflight": self.inflight, "registry_retries": self.registry_retries}
         with self.store.database:
             self.store.database.execute(
                 "UPDATE delivery_cache SET progress=?, status=?, retry_at=?, expires_at=? "
@@ -261,6 +362,11 @@ class DeliveryState:
         self.status = "retry"
         self.retry_at = now + max(0, retry_after or 0)
         self._save()
+
+    def note_registry_failure(self):
+        self.registry_retries += 1
+        self._save()
+        return self.registry_retries
 
     def unknown(self):
         self.status = "unknown"
