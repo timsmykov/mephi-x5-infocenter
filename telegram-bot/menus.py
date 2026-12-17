@@ -10,7 +10,7 @@ START = (
     "Инфоцентр X5 × МИФИ\n\nНапишите вопрос или пришлите фото либо PDF с вопросом в подписи. "
     "Закройте имена, контакты и платёжные данные. Для распознавания без поиска укажите /ocr в подписи."
 )
-HOME_ACTIONS = [[("Примеры", "examples"), ("Настройки", "settings")], [("Об Инфоцентре", "help")]]
+HOME_ACTIONS = [[("Новый вопрос", "new_question")], [("Примеры", "examples"), ("Настройки", "settings")], [("Об Инфоцентре", "help")]]
 GUIDE = render_body(Path(__file__).with_name("user-guide.md").read_text(encoding="utf-8"), rich=False)
 
 

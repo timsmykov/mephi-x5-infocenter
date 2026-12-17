@@ -70,7 +70,7 @@ class Interface:
 
     def callback_page(self, data, chat_id, *, role="buyer"):
         key = self.roles.get(chat_id)
-        if data == "home":
+        if data in ("home", "new_question"):
             return START, HOME_ACTIONS
         if data == "examples":
             return message_page("/examples", key)
@@ -315,6 +315,11 @@ class Interface:
         if callback:
             api.call("answerCallbackQuery", {"callback_query_id": callback["id"]})
             data = callback.get("data", "")
+            if data in ("home", "new_question"):
+                sender_id = callback.get("from", {}).get("id")
+                if type(sender_id) is int:
+                    self.dialog.clear_pending((chat_id, sender_id))
+                self.roles.pop(chat_id, None)
             if self.backend and (photo := re.fullmatch(r"vision:(\d{1,15})", data)):
                 self.analyze_photo(api, update, chat_id, int(photo[1]))
                 return
