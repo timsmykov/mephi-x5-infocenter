@@ -1,8 +1,8 @@
 import os
 import sys
-import time
 from pathlib import Path
 
+from chat_queue import ChatQueue
 from interface import Interface
 from question_backend import from_environment
 from telegram_api import ApiError, Telegram
@@ -37,48 +37,19 @@ def identity(api):
 def poll(api):
     info = identity(api)
     username = info["username"].casefold()
-    interface = Interface(from_environment(), os.environ.get("X5_PREFERENCES_DB", ":memory:"))
-    offset = 0
-    ready = False
-    while True:
-        try:
-            updates = api.call(
-                "getUpdates",
-                {"offset": offset, "timeout": 25, "allowed_updates": ["message", "callback_query"]},
-                timeout=35,
-            )
-            HEARTBEAT.touch()
-            if not ready:
-                print(f"@{username}: Telegram принял запрос getUpdates", flush=True)
-                ready = True
-            for update in updates:
-                try:
-                    interface.handle(api, username, update)
-                except ApiError as error:
-                    if error.code not in (400, 403):
-                        raise
-                    print(error, file=sys.stderr, flush=True)
-                except Exception as error:
-                    # A malformed update or dependency response must not block
-                    # the polling offset. Never log the payload or the file URL.
-                    print(f"Update failed ({type(error).__name__})", file=sys.stderr, flush=True)
-                    chat = update.get("message", {}).get("chat", {})
-                    if chat.get("type") == "private" and chat.get("id"):
-                        try:
-                            api.call("sendMessage", {"chat_id": chat["id"],
-                                                     "text": "Не удалось обработать сообщение. Попробуйте ещё раз."})
-                        except ApiError:
-                            pass
-                offset = update["update_id"] + 1
-                HEARTBEAT.touch()
-        except ApiError as error:
-            if error.code == 409:
-                print("Опрос остановлен: Telegram сообщил о конфликте получателей.", file=sys.stderr)
-                return
-            if error.code in (401, 404):
-                raise
-            print(error, file=sys.stderr, flush=True)
-            time.sleep(max(5, error.retry_after))
+    backend = from_environment()
+    preferences_path = os.environ.get("X5_PREFERENCES_DB", ":memory:")
+    queue = ChatQueue(
+        api,
+        username,
+        lambda: Interface(backend, preferences_path),
+        database_path=preferences_path,
+        heartbeat=HEARTBEAT.touch,
+    )
+    try:
+        queue.run()
+    finally:
+        queue.stop()
 
 
 def configure(api, upload_avatar):
