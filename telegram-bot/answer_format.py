@@ -29,6 +29,10 @@ def parts(text, maximum):
 
 CITATION_MARKER = re.compile(r"\[\[[a-z0-9-]+#[0-9]+\]\]")
 NUMBERED_CITATION = re.compile(r"(?<![\w\[])\[\d+(?:,\s*\d+)*\](?!\w|\])(?:\(https?://[^\s)]+\))?")
+RANGE_UNIT = re.compile(
+    r"\s*(?:°|℃|℉|%|‰|₽|(?:руб|кг|мг|км|см|мм|мл|шт|мин|мес)\.?(?![а-яёa-z]))",
+    re.IGNORECASE,
+)
 LIST_ITEM = re.compile(r"^[ \t]*(?:([1-9][0-9]{0,2})[.)]|[-+*])[ \t]+(\S.*)$")
 HEADING = re.compile(r"^#{1,6}\s+(.+)$")
 INLINE = re.compile(
@@ -40,7 +44,15 @@ TAGS = {"code": "code", "bold": "b", "italic": "i"}
 
 def without_citations(text):
     text = CITATION_MARKER.sub("", text)
-    return NUMBERED_CITATION.sub("", text)
+
+    def replace(match):
+        value = match.group(0)
+        bracket, _, suffix = value.partition("]")
+        if not suffix and "," in bracket and RANGE_UNIT.match(text, match.end()):
+            return value
+        return ""
+
+    return NUMBERED_CITATION.sub(replace, text)
 
 
 def inline(value, *, rich):
@@ -82,6 +94,8 @@ def render_body(text, *, rich):
                 next_item = LIST_ITEM.fullmatch(next_line)
                 if next_item:
                     if (next_item[1] is not None) != numbered:
+                        break
+                    if numbered and int(next_item[1]) <= first + len(items) - 1:
                         break
                     items.append(next_item[2].strip())
                 elif next_line.startswith(("  ", "\t")) and next_line.strip():
@@ -221,9 +235,46 @@ def send_timed(api, method, fields, question_date, render, *, uploads=None):
     return sent
 
 
+def source_footer(sources):
+    entries = []
+    seen = set()
+    for source in sources:
+        key = ("citation", source) if isinstance(source, Citation) else ("text", source)
+        if key not in seen:
+            seen.add(key)
+            entries.append(source)
+    if not entries:
+        return ""
+    citation_titles = {}
+    for entry in entries:
+        if isinstance(entry, Citation):
+            citation_titles[entry.title] = citation_titles.get(entry.title, 0) + 1
+    fragments = {}
+    for entry in entries:
+        if isinstance(entry, Citation) and citation_titles[entry.title] > 1:
+            fragment = entry.chunk_id if entry.chunk_id is not None else "page"
+            fragments[(entry.title, fragment)] = fragments.get((entry.title, fragment), 0) + 1
+    labels = []
+    number = 0
+    for entry in entries:
+        if isinstance(entry, Citation):
+            number += 1
+            label = entry.title
+            if citation_titles[entry.title] > 1:
+                fragment = entry.chunk_id if entry.chunk_id is not None else "page"
+                if fragments[(entry.title, fragment)] > 1:
+                    fragment = f"{entry.source_id}/{entry.chunk_key}"
+                label += f" (фрагмент {fragment})"
+            if len(entries) > 1:
+                label = f"{number}. {label}"
+            labels.append(label)
+        else:
+            labels.append(str(entry))
+    return "Источники · " + " · ".join(labels)
+
+
 def send_answer(api, chat_id, text, sources, *, question_date=None, picture=None, reply_markup=None):
-    labels = dict.fromkeys(source.title if isinstance(source, Citation) else source for source in sources)
-    footer = "Источники · " + " · ".join(labels) if labels else ""
+    footer = source_footer(sources)
     footer_html = escape(footer)
     footer_units = len(footer.encode("utf-16-le")) // 2
     body = list(parts(without_citations(text), RICH_PART_CHARS)) or [""]
