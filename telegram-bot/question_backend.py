@@ -16,6 +16,16 @@ DEFAULT_EFFORT = "high"
 DEFAULT_BUDGET = 12_000
 NO_EVIDENCE = "В доступных материалах не нашёл подтверждённого ответа. Попробуйте уточнить вопрос."
 LOGGER = logging.getLogger(__name__)
+FAQ_NUMERIC = re.compile(
+    r"(?<!\w)\d|%|процент|сколько|срок|\bдн(?:я|ей|и)\b|\bдень\b|недел|месяц|"
+    r"\bгод(?:а|у|ом|ы|ов|ах)?\b|\bлет\b|\bчас(?:а|ов|ы)?\b|"
+    r"сумм|стоимост|\bстоит\b|\bцен[аыуео]\w*|\bрубл\w*|\bруб\b|₽|"
+    r"исключен|лимит|порог|максимальн|минимальн|возраст|количеств|"
+    r"размер|тариф|комисс|штраф|наценк|неустойк|\bврем(?!енн)\w*|период|длительност|"
+    r"\bбалл\w*|\bбонус\w*|\bдат(?:а|ы|е|у|ой)\b|\bкогда\b|до какого|"
+    r"не распространя|не действу|не примен|кроме|за вычетом|за исключением|скидк",
+    re.I,
+)
 SHIFT = re.compile(r"пересмен|смен[аеуыой]|передач\w* касс", re.I)
 DISCREPANCY = re.compile(r"недостач|расхожд|не хватает|не сход|разниц\w* (?:в кассе|по кассе)", re.I)
 QUANTITY = re.compile(r"\d[\d ,.]*\s*(?:₽|руб|%|балл|бонус)|сколько (?:бонус|балл)", re.I)
@@ -82,7 +92,7 @@ class QuestionBackend:
         self.knowledge = knowledge
         self.models = models
 
-    def cards(self, update, slugs):
+    def cards(self, update, slugs, opened):
         for slug in slugs:
             page = self.knowledge.open(update, slug)
             if not page or page.get("frontmatter", {}).get("pilot_only") is not True:
@@ -93,6 +103,9 @@ class QuestionBackend:
             if fields:
                 answer = fields[2].strip()
                 if answer and len(answer.encode()) <= MAX_ANSWER_TOKENS:
+                    if page.get("slug", slug) != slug:
+                        continue
+                    opened[slug] = page
                     yield {"id": slug, "condition": fields[1], "answer": answer}
 
     def search_rows(self, update, query):
@@ -153,18 +166,26 @@ class QuestionBackend:
         found = self.search_rows(update, search_question)
         expanded = {ref.slug for ref in titles.values()}
         evidence.extend(self.chunks((row for row in found if row["slug"] not in expanded), titles))
-        if not context and not shift and not QUANTITY.search(question):
+        if not context and not shift and not QUANTITY.search(question) and not FAQ_NUMERIC.search(question):
             faq = {row["slug"]: row.get("title") or row["slug"]
                    for row in found if row["slug"].startswith(FAQ_PREFIX)}
+            opened = {}
             try:
-                candidates = list(self.cards(update, faq))
+                candidates = list(self.cards(update, faq, opened))
                 selected, _ = self.models.choose_faq(question, candidates, minimum_probability=FAQ_THRESHOLD)
             except ModelRequestError:
                 LOGGER.warning("FAQ selection unavailable. Continuing with authorized search results.")
                 selected = None
-            if selected:
-                citation = next((ref for ref in titles.values() if ref.slug == selected["id"]), None)
-                return Answer(selected["answer"], (citation or faq[selected["id"]],))
+            if selected and selected["id"] in opened:
+                slug = selected["id"]
+                page = opened[slug]
+                source = page.get("source_id")
+                citation = next((ref for ref in titles.values() if ref.slug == slug
+                                 and (not source or ref.source_id == source)), None)
+                if citation is None and source:
+                    citation = Citation(source, slug, None, page.get("title") or faq[slug])
+                if citation:
+                    return Answer(selected["answer"], (citation,))
         if not evidence:
             return Answer(NO_EVIDENCE, kind="no_evidence", context_input=question if context else None)
         result, _ = self.models.generate(question, evidence, effort=DEFAULT_EFFORT, budget=DEFAULT_BUDGET,
