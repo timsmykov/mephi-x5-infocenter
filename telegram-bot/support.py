@@ -37,10 +37,10 @@ class Support:
         ).fetchone()
         return ticket_id
 
-    def submit(self, key, ticket_id):
+    def submit(self, key, ticket_id, role=None):
         row = self.database.execute(
-            "SELECT questions, status FROM support_tickets WHERE chat_id=? AND sender_id=? AND id=?",
-            (*key, ticket_id),
+            "SELECT questions, status FROM support_tickets WHERE chat_id=? AND sender_id=? AND id=? AND (? IS NULL OR role=?)",
+            (*key, ticket_id, role, role),
         ).fetchone()
         if row is None:
             return "Обращение недоступно."

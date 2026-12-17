@@ -15,10 +15,32 @@ ROLES = ("buyer", "staff", "management")
 
 
 class ReaderRegistry:
-    def __init__(self, path):
+    def __init__(self, path, modes=None):
         self.path = path
+        self.lock = Lock()
+        self.modes = sqlite3.connect(modes or ":memory:", check_same_thread=False)
+        self.modes.execute("CREATE TABLE IF NOT EXISTS simulations (sender INTEGER PRIMARY KEY, role TEXT NOT NULL)")
+
+    @staticmethod
+    def sender(update):
+        return (update.get("callback_query") or update.get("message", {})).get("from", {}).get("id")
 
     def resolve(self, update):
+        assigned = self.assigned(update)
+        if assigned != "management":
+            return assigned
+        with self.lock:
+            row = self.modes.execute("SELECT role FROM simulations WHERE sender=?", (self.sender(update),)).fetchone()
+        return row[0] if row and row[0] in ROLES else assigned
+
+    def switch(self, update, role):
+        if role not in ROLES or self.assigned(update) != "management":
+            return False
+        with self.lock, self.modes:
+            self.modes.execute("INSERT OR REPLACE INTO simulations VALUES (?,?)", (self.sender(update), role))
+        return True
+
+    def assigned(self, update):
         if "callback_query" in update:
             event = update["callback_query"]
             message = event.get("message", {})

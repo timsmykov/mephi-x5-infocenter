@@ -5,6 +5,7 @@ from answer_models import AnswerModels, ModelRequestError
 from dialog import DialogContext
 from interface import Interface
 from knowledge_backend import GBrainClient, KnowledgeError
+from question_backend import NO_EVIDENCE
 
 
 class RegressionTests(unittest.TestCase):
@@ -81,8 +82,9 @@ class ReconciliationTests(unittest.TestCase):
                 answer = self.backend.answer({}, f"Недостача {amount} рублей при передаче смены.")
                 self.assertEqual("видеозаписи" in answer.text, amount > 50)
                 self.assertEqual("аудита" in answer.text, amount > 500)
-                self.assertEqual(len(answer.sources), 2 if amount > 50 else 1)
+                self.assertEqual([s.slug for s in answer.sources], ["x5-1129-whole"])
         self.models.choose_faq.assert_not_called()
+        self.models.generate.assert_not_called()
 
     def test_grouped_amount(self):
         answer = self.backend.answer({}, "При пересменке недостача 1 000 рублей.")
@@ -91,10 +93,14 @@ class ReconciliationTests(unittest.TestCase):
     def test_no_supplement_when_source_unavailable_or_historical(self):
         self.knowledge.open.side_effect = None
         for page in (None, {"type": "historical_edition", "slug": "x5-1129-whole"}):
-            self.knowledge.open.return_value = page
-            answer = self.backend.answer({}, "Недостача 600 рублей при пересменке в праздник.")
-            self.assertEqual(answer.text, "Составьте акт.")
-            self.assertEqual([s.slug for s in answer.sources], ["one"])
+            with self.subTest(page=page):
+                self.knowledge.open.return_value = page
+                answer = self.backend.answer({}, "Недостача 600 рублей при пересменке в праздник.")
+                self.assertEqual(answer.kind, "no_evidence")
+                self.assertEqual(answer.text, NO_EVIDENCE)
+                self.assertNotIn("Составьте акт.", answer.text)
+                self.assertEqual(answer.sources, ())
+        self.models.generate.assert_not_called()
 
     def test_quantity_question_bypasses_generic_faq(self):
         self.backend.answer({}, "Сколько бонусов начисляется за покупку алкоголя?")

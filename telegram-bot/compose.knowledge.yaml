@@ -1,6 +1,10 @@
 services:
   bot:
+    ports:
+      - "127.0.0.1:18979:8091"
     environment:
+      X5_DOCS_URL: https://x5-infocenter.vercel.app/docs
+      X5_MODES_DB: /run/x5-preferences/modes.sqlite3
       OPENAI_API_KEY: ${OPENAI_API_KEY:?OPENAI_API_KEY is required}
       X5_GBRAIN_URL: ${X5_GBRAIN_URL:?X5_GBRAIN_URL is required}
       X5_GBRAIN_SOURCE: ${X5_GBRAIN_SOURCE:?X5_GBRAIN_SOURCE is required}
