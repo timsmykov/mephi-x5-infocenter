@@ -11,6 +11,7 @@ services:
     volumes:
       - ./docs_api.py:/app/docs_api.py:ro
       - ./bot.py:/app/bot.py:ro
+      - ./chat_queue.py:/app/chat_queue.py:ro
       - ./attachments.py:/app/attachments.py:ro
       - ./ocr_worker.py:/app/ocr_worker.py:ro
       - ./interface.py:/app/interface.py:ro
