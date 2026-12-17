@@ -389,6 +389,10 @@ class QuestionBackend:
                                                          effort=DEFAULT_EFFORT, budget=DEFAULT_BUDGET, **options)
                 except (KnowledgeError, ModelRequestError):
                     LOGGER.warning("Follow-up unavailable. Returning the first grounded result.")
+        if result["kind"] == "no_evidence" and not result["sources"]:
+            # Uncited refusal prose is not grounded evidence: never relay it.
+            return Answer(NO_EVIDENCE, (), "no_evidence", (),
+                          question if context else None)
         refs = tuple(dict.fromkeys(titles[source] for source in result["sources"]))
         choices = ()
         if result["kind"] == "clarify":
