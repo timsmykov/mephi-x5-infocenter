@@ -418,7 +418,7 @@ class StreamingTests(InterfaceTests):
             fields = api.call.call_args.args[1]
             self.assertIn("Напишите вопрос", fields["text"])
             callbacks = [button["callback_data"] for row in fields["reply_markup"]["inline_keyboard"] for button in row]
-            self.assertEqual(callbacks, ["examples", "settings", "help"])
+            self.assertEqual(callbacks, ["new_question", "examples", "settings", "help"])
             interface.callback_page("settings:streaming", 42)
             interface.preferences.close()
             reopened = self.make_interface(preferences_path=path)

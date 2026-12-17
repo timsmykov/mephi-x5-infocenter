@@ -1,21 +1,60 @@
 import logging
+from math import ceil
 import re
 from sqlite3 import Error as RegistryError, connect
-from time import monotonic
+from time import monotonic, time
 
 from attachments import Attachment, AttachmentError, MAX_QUESTION, check_input
 from answer_format import AnswerDraft, parts, send_answer, send_timed
 from answer_models import ModelRequestError
-from dialog import DialogContext, DialogStore
-from knowledge_backend import KnowledgeError
+from chat_queue import MemoryDatabase, open_memory_database
+from dialog import DeliveryStore, DialogContext, DialogStore, TranscriptProgress
+from knowledge_backend import KnowledgeError, ReaderRegistry
+from docs_api import DOCS_URL, LABELS, document_button
 from menus import (HOME_ACTIONS, ROLES, START, help_page, message_page, reply_markup, role_menu,
                    role_picker, topic_page)
 from source_reference import Citation, REFERENCE, excerpt_preview
 from support import Support
+from telegram_api import ApiError
 
 LOGGER = logging.getLogger(__name__)
 SOURCE_ROLES = ("staff", "management")
 FILE_MARKER = "\nВложение пользователя:\n"
+TRANSCRIPT_COMMANDS = ("/ocr", "распознай текст", "прочитай текст")
+REGISTRY_RETRY_DELAY = 1
+REGISTRY_RETRY_LIMIT = 2
+DELIVERY_UNAVAILABLE = "Не удалось доставить ответ: доступ к материалам изменился. Задайте вопрос ещё раз."
+DELIVERY_INTERRUPTED = ("Отправка ответа прервана: часть сообщения уже отправлена, "
+                        "а оставшийся текст устарел. Задайте вопрос ещё раз.")
+TRANSCRIPT_INTERRUPTED = "Не удалось подтвердить доставку распознанного текста. Пришлите файл ещё раз."
+
+
+def encode_visible_sources(sources):
+    """Serialize the exact visible sources sequence as JSON-compatible values."""
+    encoded = []
+    for source in sources:
+        if isinstance(source, Citation):
+            encoded.append({"source_id": source.source_id, "slug": source.slug,
+                            "chunk_id": source.chunk_id, "title": source.title})
+        else:
+            encoded.append(source)
+    return encoded
+
+
+def decode_visible_sources(values):
+    """Restore visible sources, accepting legacy cache rows containing strings."""
+    if isinstance(values, str):
+        values = (values,)
+    sources = []
+    for value in values or ():
+        if isinstance(value, dict) and {"source_id", "slug", "chunk_id", "title"} <= value.keys():
+            sources.append(Citation(value["source_id"], value["slug"],
+                                    value["chunk_id"], value["title"]))
+        elif isinstance(value, (list, tuple)) and len(value) == 4:
+            sources.append(Citation(*value))
+        else:
+            sources.append(value)
+    return tuple(sources)
 
 GUIDE_REQUEST = re.compile(
     r"(?:что (?:это (?:вообще )?за|такое) (?:система|бот|инфоцентр|база знаний)(?: [xх]5(?: мифи)?)?"
@@ -34,8 +73,14 @@ class Interface:
         self.roles = {}
         self.photos = {}
         self.backend = backend
-        self.preferences = connect(preferences_path)
+        if isinstance(preferences_path, MemoryDatabase):
+            self.preferences = open_memory_database(preferences_path)
+        elif preferences_path in (None, "", ":memory:"):
+            self.preferences = open_memory_database(MemoryDatabase())
+        else:
+            self.preferences = connect(preferences_path)
         self.dialog = DialogStore(self.preferences)
+        self.deliveries = DeliveryStore(self.preferences)
         self.support = Support(self.preferences, backend.models) if backend else None
         with self.preferences:
             self.preferences.execute("""
@@ -60,6 +105,55 @@ class Interface:
                 LOGGER.warning("Role registry unavailable while rendering Telegram response")
         return "buyer"
 
+    def manager(self, update):
+        if self.backend and isinstance(self.backend.knowledge.registry, ReaderRegistry):
+            try:
+                return self.backend.knowledge.registry.assigned(update) == "management"
+            except RegistryError:
+                return False
+        return False
+
+    def navigation(self, update, text, rows):
+        if self.manager(update):
+            name = LABELS[self.reader_role(update)]
+            rows = [[(f"Сменить роль · {name}", "simulate:menu")], *rows]
+        if DOCS_URL and self.backend:
+            rows = [*rows, [("База знаний", document_button())]]
+        return text, rows
+
+    def simulation(self, update, chat_id, role):
+        if not self.manager(update):
+            return "Переключать роли может только менеджер.", [[("Назад", "home")]]
+        registry = self.backend.knowledge.registry
+        previous = registry.resolve(update)
+        restored = False
+        if role != "menu":
+            if not registry.switch(update, role):
+                return "Роль недоступна.", [[("Назад", "home")]]
+            sender = registry.sender(update)
+            self.roles.pop(chat_id, None)
+            self.dialog.clear_pending((chat_id, sender))
+            self.photos = {k: v for k, v in self.photos.items() if k[:2] != (chat_id, sender)}
+            restored = role == "management" and previous != "management"
+        active = registry.resolve(update)
+        rows = [[(("✓ " if key == active else "") + label, "simulate:" + key)] for key, label in LABELS.items()]
+        if active != "management":
+            rows.append([("Вернуться к роли менеджера", "simulate:management")])
+        rows.append([("В меню", "home")])
+        lines = []
+        if restored:
+            lines.append("Роль менеджера восстановлена.")
+        lines.append(f"Сейчас вы задаёте вопросы как {LABELS[active].lower()}.")
+        lines.append("Роль меняет доступ к документам и ответам.")
+        if active == "management":
+            lines.append("Деморежим выключен. /role открывает список ролей, чтобы включить его снова.")
+        else:
+            lines.append("Деморежим включён. /role открывает список ролей для переключения; "
+                         "вернуться к менеджеру можно кнопкой «Вернуться к роли менеджера» или ролью «Менеджер».")
+        lines.append("Выбор примеров в разделе «Примеры» меняет только примеры вопросов "
+                     "и не меняет роль и доступ к документам.")
+        return "\n".join(lines), rows
+
     def settings_page(self, chat_id, role):
         streaming, sources = self.preferences_for(chat_id)
         rows = [[("Показ по мере набора: " + ("вкл" if streaming else "выкл"), "settings:streaming")]]
@@ -70,7 +164,7 @@ class Interface:
 
     def callback_page(self, data, chat_id, *, role="buyer"):
         key = self.roles.get(chat_id)
-        if data == "home":
+        if data in ("home", "new_question"):
             return START, HOME_ACTIONS
         if data == "examples":
             return message_page("/examples", key)
@@ -130,14 +224,18 @@ class Interface:
             send_answer(api, chat_id, title + "\n\n" + body, [], question_date=date)
         return True
 
-    def picture_for(self, update, question, sources, *, disclose_source):
+    def picture_for(self, update, question, sources, *, disclose_source, strict_registry=False):
         if not re.search(r"\b(?:скриншот\w*|снимок\s+(?:документ\w*|фрагмент\w*))", question, re.I):
             return None
         for ref in sources:
             if isinstance(ref, Citation):
                 try:
                     page = self.backend.knowledge.open_chunk(update, ref.source_id, ref.slug, ref.chunk_id)
-                except (KnowledgeError, RegistryError):
+                except RegistryError:
+                    if strict_registry:
+                        raise
+                    continue
+                except KnowledgeError:
                     continue
                 if page:
                     title = ref.title if disclose_source else "Фрагмент документа"
@@ -177,7 +275,22 @@ class Interface:
         attachment = vision or Attachment.select(message)
         check_input(attachment.caption)
         chat_id = message["chat"]["id"]
-        key = (chat_id, message["from"]["id"])
+        sender_id = message.get("from", {}).get("id")
+        message_id = message.get("message_id")
+        key = (chat_id, sender_id)
+        track = type(sender_id) is int and type(message_id) is int
+        transcript = not vision and attachment.caption.casefold() in TRANSCRIPT_COMMANDS
+        if transcript and track:
+            progress = self.dialog.transcript(key, message_id)
+            if progress is not None:
+                remaining = progress.retry_at - time()
+                if remaining > 0:
+                    raise ApiError("sendMessage", 429, max(1, ceil(remaining)))
+                if progress.expired:
+                    self._abort_transcript(api, chat_id, key, message_id, progress)
+                    return None
+                self.send_transcript(api, chat_id, key, message_id, progress=progress)
+                return None
         if vision:
             content = self.backend.models.describe_photo(attachment.read(api, vision=True))
             if not content:
@@ -201,8 +314,9 @@ class Interface:
             self.offer_vision(api, message, attachment,
                               "Не удалось уверенно прочитать текст. Пришлите более чёткий снимок.")
             return None
-        if not vision and attachment.caption.casefold() in ("/ocr", "распознай текст", "прочитай текст"):
-            self.send_transcript(api, chat_id, content)
+        if transcript:
+            self.send_transcript(api, chat_id, key if track else None, message_id if track else None,
+                                 content=content)
             return None
         if not attachment.caption and "?" not in content and not context:
             notice = ("На фото вижу" if vision else "Распознал текст") + ":\n" + content[:600]
@@ -214,7 +328,7 @@ class Interface:
             else:
                 sent = api.call("sendMessage", {"chat_id": chat_id, "text": notice,
                                                "link_preview_options": {"is_disabled": True}})
-            self.dialog.record(key, message["message_id"], [sent["message_id"]],
+            self.dialog.record(key, message_id, [sent["message_id"]],
                                DialogContext(role, (FILE_MARKER + content,), "", (), (), True), pending=True)
             return None
         if len(attachment.caption) + len(content) > MAX_QUESTION:
@@ -222,14 +336,122 @@ class Interface:
         prefix = "На фото вижу: " + content + "\n\n" if vision else "По тексту вложения\n\n"
         return attachment.caption + FILE_MARKER + content, prefix
 
+    def cached_delivery_status(self, update, state):
+        """Return allowed, denied, or unavailable after rechecking access."""
+        if not self.backend:
+            return "denied"
+        for attempt in range(2):
+            try:
+                role = self.backend.knowledge.registry.resolve(update)
+                if role != state.role:
+                    return "denied"
+                for ref in state.payload.get("access_sources", []):
+                    page = self.backend.knowledge.open_chunk(update, ref[0], ref[1], ref[2])
+                    if not page:
+                        return "denied"
+                return "allowed"
+            except RegistryError:
+                if attempt:
+                    LOGGER.warning("Role registry unavailable while verifying cached delivery")
+                    return "unavailable"
+            except KnowledgeError:
+                return "denied"
+        return "unavailable"
+
+    def cached_delivery_allowed(self, update, state):
+        return self.cached_delivery_status(update, state) == "allowed"
+
+    def registry_unavailable(self, api, state):
+        """Retry a temporary registry outage a bounded number of times, then stop."""
+        if state.note_registry_failure() <= REGISTRY_RETRY_LIMIT:
+            raise ApiError("sendRichMessage", 429, REGISTRY_RETRY_DELAY)
+        notice = DELIVERY_INTERRUPTED if state.ids() else DELIVERY_UNAVAILABLE
+        api.call("sendMessage", {
+            "chat_id": state.key[0],
+            "text": notice,
+            "link_preview_options": {"is_disabled": True},
+        })
+        self.dialog.record(state.key[:2], state.key[2], state.ids(),
+                           DialogContext(state.role, (), "", (), ()), pending=False)
+        state.unknown()
+
+    def reject_cached_delivery(self, api, state):
+        api.call("sendMessage", {
+            "chat_id": state.key[0],
+            "text": DELIVERY_UNAVAILABLE,
+            "link_preview_options": {"is_disabled": True},
+        })
+        state.unknown()
+
+    def notify_interrupted(self, api, state):
+        api.call("sendMessage", {
+            "chat_id": state.key[0],
+            "text": DELIVERY_INTERRUPTED,
+            "link_preview_options": {"is_disabled": True},
+        })
+        self.dialog.record(state.key[:2], state.key[2], state.ids(),
+                           DialogContext(state.role, (), "", (), ()), pending=False)
+        state.delete()
+
+    def finish_delivery(self, state):
+        data = state.payload["dialog"]
+        sent = state.ids()
+        if sent:
+            context = DialogContext(
+                data["role"], tuple(data["questions"]), data["answer"], tuple(data["choices"]),
+                tuple(Citation(*ref) for ref in data["sources"]),
+            )
+            self.dialog.record(state.key[:2], state.key[2], sent, context, pending=data["pending"])
+        state.delete()
+
     def answer_question(self, api, update, message, text, *, vision=None):
         chat_id = message["chat"]["id"]
         sender_id = message.get("from", {}).get("id")
         message_id = message.get("message_id")
         key = (chat_id, sender_id)
         can_record = type(sender_id) is int and type(message_id) is int
-        if can_record and not vision and self.dialog.already_answered(key, message_id):
-            return
+        if can_record and not vision:
+            if self.dialog.already_answered(key, message_id):
+                return
+            state = self.deliveries.load(key, message_id)
+            if state is not None:
+                if state.status == "expired":
+                    self.notify_interrupted(api, state)
+                    return
+                if state.interrupted() or state.status == "unknown":
+                    return
+                now = time()
+                if state.retry_at > now:
+                    raise ApiError("sendRichMessage", 429, max(1, ceil(state.retry_at - now)))
+                verification = self.cached_delivery_status(update, state)
+                if verification == "unavailable":
+                    self.registry_unavailable(api, state)
+                    return
+                if verification != "allowed":
+                    self.reject_cached_delivery(api, state)
+                    return
+                spec = state.payload.get("picture")
+                picture = None
+                if spec is not None:
+                    refs = tuple(Citation(*ref) for ref in spec["sources"])
+                    try:
+                        picture = self.picture_for(update, spec["question"], refs,
+                                                   disclose_source=spec["disclose_source"],
+                                                   strict_registry=True)
+                    except RegistryError:
+                        self.registry_unavailable(api, state)
+                        return
+                    if picture is None:
+                        self.reject_cached_delivery(api, state)
+                        return
+                send_answer(api, chat_id, state.payload["text"],
+                            decode_visible_sources(state.payload.get("sources")),
+                            question_date=state.payload.get("question_date"),
+                            picture=picture, reply_markup=state.payload.get("reply_markup"),
+                            delivery=state)
+                if state.done:
+                    self.finish_delivery(state)
+                return
 
         reply_id = message.get("reply_to_message", {}).get("message_id")
         context = self.dialog.context(key, reply_id) if can_record else None
@@ -276,7 +498,7 @@ class Interface:
             answer += f"\n\n{choices}\n\nОтветьте номером или напишите свой вариант."
         disclose_source = role in SOURCE_ROLES
         picture = self.picture_for(update, text.partition(FILE_MARKER)[0], result.sources, disclose_source=disclose_source)
-        visible_sources = result.sources if disclose_source and show_sources else []
+        visible_sources = tuple(result.sources) if disclose_source and show_sources else ()
         questions = context.questions if context else ()
         entry = text if result.context_input is None else result.context_input
         if entry:
@@ -289,8 +511,42 @@ class Interface:
             ticket_id = self.support.offer(key, message_id, role, [q for q in ticket_questions if q] or
                                            ["Пользователь просит уточнить вопрос по вложению."])
             markup = reply_markup([[("Обратиться в поддержку", f"support:{ticket_id}")]])
+        if DOCS_URL and result.kind == "answer" and show_sources:
+            refs = list(dict.fromkeys(r for r in result.sources if isinstance(r, Citation)))
+            if refs:
+                markup = reply_markup([[(f"Открыть источник {i}" if len(refs) > 1 else "Открыть источник",
+                                         document_button(ref))] for i, ref in enumerate(refs, 1)])
+        if self.manager(update) and role != "management":
+            answer = f"Режим проверки · {LABELS[role]}\n\n" + answer
+            markup = markup or {"inline_keyboard": []}
+            markup["inline_keyboard"].append([{"text": "Сменить роль", "callback_data": "simulate:menu"}])
+        state = None
+        if can_record and not transient:
+            refs = [(r.source_id, r.slug, r.chunk_id, r.title)
+                    for r in result.sources if isinstance(r, Citation)]
+            context_refs = [(r.source_id, r.slug, r.chunk_id, r.title)
+                            for r in (context.sources if context else ()) if isinstance(r, Citation)]
+            access_refs = list(dict.fromkeys((*refs, *context_refs)))
+            payload = {
+                "text": answer,
+                "sources": encode_visible_sources(visible_sources),
+                "question_date": date if type(date) is int else None,
+                "reply_markup": markup,
+                "picture": ({"question": text.partition(FILE_MARKER)[0],
+                             "sources": refs, "disclose_source": disclose_source}
+                            if picture is not None else None),
+                "access_sources": access_refs,
+                "dialog": {"role": role, "questions": list(questions), "answer": result.text[:3000],
+                           "choices": list(result.choices), "sources": refs,
+                           "pending": result.kind == "clarify"},
+            }
+            state = self.deliveries.prepare(key, message_id, role, payload)
         sent = send_answer(api, chat_id, answer, visible_sources,
-                           question_date=date, picture=picture, reply_markup=markup)
+                           question_date=date, picture=picture, reply_markup=markup, delivery=state)
+        if state is not None:
+            if state.done:
+                self.finish_delivery(state)
+            return
         if can_record and sent:
             self.dialog.record(
                 key, message_id, sent,
@@ -298,11 +554,60 @@ class Interface:
                 pending=result.kind == "clarify",
             )
 
-    @staticmethod
-    def send_transcript(api, chat_id, content):
-        for part in parts(content, 4000):
-            api.call("sendMessage", {"chat_id": chat_id, "text": part,
-                                     "link_preview_options": {"is_disabled": True}})
+    def _abort_transcript(self, api, chat_id, key, message_id, progress):
+        api.call("sendMessage", {
+            "chat_id": chat_id,
+            "text": TRANSCRIPT_INTERRUPTED,
+            "link_preview_options": {"is_disabled": True},
+        })
+        self.dialog.mark_transient(key, message_id, progress.message_ids)
+
+    def send_transcript(self, api, chat_id, key=None, message_id=None, *, content=None, progress=None):
+        if key is None or message_id is None:
+            for part in parts(content or "", 4000):
+                api.call("sendMessage", {"chat_id": chat_id, "text": part,
+                                         "link_preview_options": {"is_disabled": True}})
+            return
+        if progress is None:
+            progress = TranscriptProgress(parts=tuple(parts(content or "", 4000)))
+            self.dialog.save_transcript(key, message_id, progress)
+        if progress.expired:
+            remaining = progress.retry_at - time()
+            if remaining > 0:
+                raise ApiError("sendMessage", 429, max(1, ceil(remaining)))
+            self._abort_transcript(api, chat_id, key, message_id, progress)
+            return
+        if progress.inflight is not None:
+            self._abort_transcript(api, chat_id, key, message_id, progress)
+            return
+        remaining = progress.retry_at - time()
+        if remaining > 0:
+            raise ApiError("sendMessage", 429, max(1, ceil(remaining)))
+        while progress.confirmed < len(progress.parts):
+            index = progress.confirmed
+            progress.inflight = index
+            self.dialog.save_transcript(key, message_id, progress)
+            try:
+                message = api.call("sendMessage", {
+                    "chat_id": chat_id, "text": progress.parts[index],
+                    "link_preview_options": {"is_disabled": True},
+                })
+            except ApiError as exc:
+                if exc.code == 429:
+                    progress.inflight = None
+                    progress.retry_at = time() + max(0, exc.retry_after or 0)
+                    self.dialog.save_transcript(key, message_id, progress)
+                raise
+            message_ids = progress.message_ids
+            sent_id = message.get("message_id") if isinstance(message, dict) else None
+            if type(sent_id) is int:
+                message_ids = (*message_ids, sent_id)
+            progress.message_ids = message_ids
+            progress.confirmed = index + 1
+            progress.inflight = None
+            progress.retry_at = 0.0
+            self.dialog.save_transcript(key, message_id, progress)
+        self.dialog.mark_transient(key, message_id, progress.message_ids)
 
     def handle(self, api, username, update):
         callback = update.get("callback_query", {})
@@ -315,17 +620,27 @@ class Interface:
         if callback:
             api.call("answerCallbackQuery", {"callback_query_id": callback["id"]})
             data = callback.get("data", "")
+            if data in ("home", "new_question"):
+                sender_id = callback.get("from", {}).get("id")
+                if type(sender_id) is int:
+                    self.dialog.clear_pending((chat_id, sender_id))
+                self.roles.pop(chat_id, None)
             if self.backend and (photo := re.fullmatch(r"vision:(\d{1,15})", data)):
                 self.analyze_photo(api, update, chat_id, int(photo[1]))
                 return
             if self.support and (ticket := re.fullmatch(r"support:([1-9][0-9]{0,17})", data)):
                 sender_id = callback.get("from", {}).get("id")
                 if type(sender_id) is int:
-                    notice = self.support.submit((chat_id, sender_id), int(ticket[1]))
+                    notice = self.support.submit((chat_id, sender_id), int(ticket[1]), self.reader_role(update))
                     api.call("sendMessage", {"chat_id": chat_id, "text": notice})
                 return
             role = self.reader_role(update) if data.startswith("settings") else "buyer"
-            text, rows = self.callback_page(data, chat_id, role=role)
+            if data.startswith("simulate:"):
+                text, rows = self.simulation(update, chat_id, data[9:])
+            else:
+                text, rows = self.callback_page(data, chat_id, role=role)
+                if data in ("home", "new_question") or data.startswith("settings"):
+                    text, rows = self.navigation(update, text, rows)
             if text == message.get("text") and reply_markup(rows) == message.get("reply_markup"):
                 return
             api.call(
@@ -369,9 +684,13 @@ class Interface:
             elif self.backend:
                 self.answer_question(api, update, message, text)
                 return
-        if text == "/settings":
+        if text == "/role":
+            answer, rows = self.simulation(update, chat_id, "menu")
+        elif text == "/settings":
             answer, rows = self.settings_page(chat_id, self.reader_role(update))
         else:
             answer, rows = message_page(text, self.roles.get(chat_id))
+        if text in ("/start", "/settings"):
+            answer, rows = self.navigation(update, answer, rows)
         send_timed(api, "sendMessage", {"chat_id": chat_id, "reply_markup": reply_markup(rows)}, message.get("date"),
                    lambda timing: {"text": answer + (f"\n\n{timing}" if timing else "")})

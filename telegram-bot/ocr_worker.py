@@ -69,6 +69,26 @@ def has_text(text):
     return len(re.findall(r"[a-zа-яё0-9]", text, re.I)) >= 4
 
 
+def text_layer(content, page, number, total):
+    # AnyDoc only handles the embedded text locally. Never opt into hosted OCR.
+    try:
+        part = content
+        if total > 1:
+            with tempfile.TemporaryDirectory() as work:
+                run_tool(["pdfseparate", *page, "-", work + "/page-%d.pdf"], content)
+                with open(f"{work}/page-{number}.pdf", "rb") as stream:
+                    part = stream.read(16_000_001)
+                if len(part) > 16_000_000:
+                    raise Unreadable("large")
+        # Release native thread pools before allocating Poppler raster buffers.
+        parser = ("import sys,anydoc; sys.stdout.write(anydoc.to_markdown_bytes("
+                  "sys.stdin.buffer.read(), format='pdf', ocr='reject'))")
+        return run_tool([sys.executable, "-I", "-c", parser], part).decode()
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        pass
+    return run_tool(["pdftotext", *page, "-layout", "-", "-"], content).decode()
+
+
 def read_pdf(content):
     info = run_tool(["pdfinfo", "-"], content).decode(errors="replace")
     pages = re.search(r"^Pages:\s+([0-9]+)", info, re.M)
@@ -80,7 +100,7 @@ def read_pdf(content):
     skipped = []
     for number in range(1, int(pages[1]) + 1):
         page = ["-f", str(number), "-l", str(number)]
-        text = run_tool(["pdftotext", *page, "-layout", "-", "-"], content).decode()
+        text = text_layer(content, page, number, int(pages[1]))
         text = " ".join(text.split())
         # A scan may also have an embedded page number or short running header.
         if len(text) < 40 or not has_text(text):
